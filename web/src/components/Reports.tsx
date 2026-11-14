@@ -247,7 +247,8 @@ export function UsersView({ snapshot }: { snapshot: Snapshot }) {
     {
       title: '用户',
       dataIndex: 'username',
-      render: (u: string) => <Typography.Text strong>{u}</Typography.Text>,
+      width: 180,
+      render: (u: string) => <Typography.Text strong style={{ whiteSpace: 'nowrap' }}>{u}</Typography.Text>,
     },
     { title: '占用 GPU', dataIndex: 'gpu_count', align: 'right', width: 100, sorter: (a, b) => a.gpu_count - b.gpu_count, defaultSortOrder: 'descend' },
     { title: '显存合计', dataIndex: 'mem_mib', align: 'right', width: 110, render: (m: number) => gib(m) },
@@ -299,10 +300,7 @@ export function UsersView({ snapshot }: { snapshot: Snapshot }) {
           columns={userColumns}
           dataSource={snapshot.users}
           pagination={false}
-          // NO `scroll={{x:'max-content'}}` here. With max-content antd derives
-          // column widths from the row content, and an expanded row is a single
-          // cell spanning every column -- so expanding one row collapsed all the
-          // other columns to zero width and the table lost its header.
+          scroll={{ x: 900 }}
           rowClassName="user-row row-clickable"
           expandable={{
             // Same as the GPU table: clicking anywhere on the row toggles the
