@@ -270,7 +270,10 @@ async function pollCycle() {
       }
 
       state.applyResult(host.id, result);
-      if (!result.ok) log(`${host.id}: poll failed (${result.durationMs}ms) - ${result.error}`);
+      if (!result.ok) {
+        const stage = result.probeStage ? `; probe stage: ${result.probeStage}` : '';
+        log(`${host.id}: poll failed (${result.durationMs}ms) - ${result.error}${stage}`);
+      }
     }),
   );
 

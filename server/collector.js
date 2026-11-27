@@ -334,6 +334,7 @@ export class Collector {
   probeHost(host) {
     const startedAt = Date.now();
     const args = this.buildSshArgs(host);
+    const timeoutMs = this.timeoutMs;
 
     return new Promise((resolvePromise) => {
       let child;
@@ -351,6 +352,8 @@ export class Collector {
 
       let stdout = '';
       let stderr = '';
+      let stderrLine = '';
+      let probeStage = 'no-marker';
       let settled = false;
       let timedOut = false;
       let oversized = false;
@@ -386,7 +389,7 @@ export class Collector {
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
         terminate();
-      }, this.timeoutMs);
+      }, timeoutMs);
 
       child.stdout.on('data', (chunk) => {
         if (settled) return;
@@ -398,8 +401,18 @@ export class Collector {
       });
       child.stderr.on('data', (chunk) => {
         if (settled) return;
-        // Keep the tail: ssh prints the useful diagnostic last.
-        stderr = (stderr + chunk).slice(-2000);
+        // A progress marker can span chunks. Keep it separately from the SSH
+        // diagnostic tail so a later error cannot displace the last stage.
+        const lines = (stderrLine + chunk).split('\n');
+        stderrLine = lines.pop().slice(-2000);
+        for (const line of lines) {
+          const marker = /^GPUStatus stage: ([a-z0-9-]+)$/.exec(line);
+          if (marker) {
+            probeStage = marker[1];
+          } else {
+            stderr = (stderr + line + '\n').slice(-2000);
+          }
+        }
       });
 
       // The probe is written to ssh's stdin. If ssh dies first (auth failure)
@@ -417,7 +430,7 @@ export class Collector {
 
       child.on('close', (code, signal) => {
         if (timedOut) {
-          finish({ ok: false, error: `probe timed out after ${this.timeoutMs}ms`, timedOut: true });
+          finish({ ok: false, error: `probe timed out after ${timeoutMs}ms`, timedOut: true, probeStage });
           return;
         }
         if (oversized) {
@@ -427,7 +440,7 @@ export class Collector {
         if (code !== 0) {
           // Surface ssh's own message: "Permission denied (publickey)",
           // "No route to host", "Connection refused", ...
-          const detail = stderr.trim().split('\n').filter(Boolean).slice(-2).join(' | ');
+          const detail = (stderr + stderrLine).trim().split('\n').filter(Boolean).slice(-2).join(' | ');
           finish({
             ok: false,
             error: detail

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deriveHostLabel, loadConfig, parseJsonc, resolveHostLabel, serializeConfig } from '../config.js';
-import { computeCpuPct, deriveSample, shellQuote } from '../collector.js';
+import { Collector, computeCpuPct, deriveSample, shellQuote } from '../collector.js';
 import { Db, aggregateUserUsage, occupancyCost } from '../db/index.js';
 import { repairContainerUids } from '../db/repairs.js';
 import { loadPrices, priceOfGpuName } from '../prices.js';
@@ -1002,10 +1002,49 @@ exit 0
     });
     assert.equal(res.status, 0, `probe failed: ${res.stderr}`);
     const doc = JSON.parse(res.stdout);
+    assert.match(res.stderr, /^GPUStatus stage: nvidia-pmon$/m);
+    assert.ok(res.stderr.endsWith('GPUStatus stage: complete\n'));
     const paths = (doc.disks ?? []).map((d) => d.path);
     assert.ok(!paths.includes('/'), `root leaked back into disks: ${paths.join(', ')}`);
     assert.ok(!paths.includes('/boot/efi'), `EFI partition leaked back into disks: ${paths.join(', ')}`);
   } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('probe timeouts retain the last stage without hiding SSH errors', async () => {
+  const bin = mkdtempSync(join(tmpdir(), 'gpustatus-ssh-stub-'));
+  const oldPath = process.env.PATH;
+  try {
+    // The fake SSH process can hang without leaving a remote child behind.
+    writeFileSync(join(bin, 'ssh'), `#!${process.execPath}
+const mode = process.argv.at(-1);
+process.stdin.resume();
+if (mode === 'failed') {
+  process.stderr.write('GPUStatus stage: host-identity\\nPermission denied (publickey).');
+  process.exitCode = 255;
+} else {
+  if (mode === 'started') {
+    process.stderr.write('GPUStatus stage: host-identity\\nGPUStatus sta');
+    setTimeout(() => process.stderr.write('ge: nvidia-pmon\\n' + 'x'.repeat(2500) + '\\n'), 10);
+  }
+  setInterval(() => {}, 1000);
+}
+`, { mode: 0o755 });
+    process.env.PATH = `${bin}:${oldPath}`;
+
+    const collector = new Collector({ poll: { timeoutMs: 750 } });
+    collector.buildSshArgs = (host) => [host.ssh];
+    const [started, noMarker, failed] = await Promise.all(
+      ['started', 'no-marker', 'failed'].map((ssh) => collector.probeHost({ ssh })),
+    );
+
+    assert.equal(started.error, 'probe timed out after 750ms');
+    assert.equal(started.probeStage, 'nvidia-pmon');
+    assert.equal(noMarker.probeStage, 'no-marker');
+    assert.equal(failed.error, 'ssh exit 255: Permission denied (publickey).');
+  } finally {
+    process.env.PATH = oldPath;
     rmSync(bin, { recursive: true, force: true });
   }
 });

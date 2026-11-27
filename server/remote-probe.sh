@@ -3,7 +3,7 @@
 #  GPUStatus :: remote probe
 # ------------------------------------------------------------------------------
 #  Runs ON the monitored GPU host. Reads system state and prints EXACTLY ONE
-#  JSON object on stdout.
+#  JSON object on stdout. Progress markers on stderr are for timeout diagnosis.
 #
 #  Requirements (deliberately minimal -- nothing is installed on the target):
 #    * POSIX /bin/sh
@@ -67,6 +67,9 @@ done
 
 # --- collection ---------------------------------------------------------------
 
+probe_stage() { printf 'GPUStatus stage: %s\n' "$1" >&2; }
+
+probe_stage host-identity
 TS=$(date +%s 2>/dev/null || echo 0)
 HOSTN=$(hostname 2>/dev/null || echo unknown)
 UNAME=$(uname -srm 2>/dev/null || echo '')
@@ -120,6 +123,7 @@ else
   # !! nvidia-smi prints NVML failures to STDOUT while exiting non-zero, so the
   # exit code must be honoured -- otherwise the error text would be parsed as a
   # data row and fabricate a phantom GPU with all-null fields.
+  probe_stage nvidia-gpu-query
   GPU_CSV=$(nvidia-smi --query-gpu="$GPU_FIELDS" --format=csv,noheader,nounits 2>&1)
   GPU_RC=$?
   if [ "$GPU_RC" -ne 0 ]; then
@@ -128,6 +132,7 @@ else
     err "nvidia_smi_failed"
   fi
 
+  probe_stage nvidia-process-query
   PROC_CSV=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory \
     --format=csv,noheader,nounits 2>&1)
   PROC_RC=$?
@@ -139,6 +144,7 @@ else
 
   # pmon is the only nvidia-smi interface exposing utilisation per PID.
   # An empty result is normal when no client process is attached to any GPU.
+  probe_stage nvidia-pmon
   PMON=$(nvidia-smi pmon -c 1 2>&1)
   PMON_RC=$?
   if [ "$PMON_RC" -ne 0 ]; then
@@ -149,6 +155,7 @@ else
   # pid -> owning user. One `ps` call resolves every client PID at once.
   # `ps` is used rather than /proc/<pid>/status so that the answer is correct for
   # processes owned by other users, and it never requires root.
+  probe_stage process-owners
   PIDS=$(printf '%s\n' "$PROC_CSV" | awk -F, '
     NF >= 4 {
       p = $2; gsub(/[ \t\r]/, "", p)
@@ -240,6 +247,7 @@ NVRM_LINE=""
 # Only if /proc is unavailable (not the case on a working NVIDIA host).
 DRIVER_VERSION=""
 if [ -z "$NVRM_LINE" ] && [ -n "$GPU_CSV" ]; then
+  probe_stage nvidia-driver-version
   DRIVER_VERSION=$(nvidia-smi --version 2>/dev/null | awk -F: '
     /KMD version|DRIVER version/ {
       gsub(/[[:space:]]/, "", $2)
@@ -258,6 +266,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
 # --- emit: sections in, one JSON document out --------------------------------
 
 {
+  probe_stage host-metrics
   printf '%s\tMETA\n' "$SECTION"
   printf 'probe_version\t%s\n' "$PROBE_VERSION"
   printf 'ts\t%s\n' "$TS"
@@ -284,6 +293,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
   # ---- local filesystem usage -------------------------------------------
   # The local mount list comes from /proc/mounts and is filtered by type, so df
   # is only ever asked about local storage and can never block on the network.
+  probe_stage local-disk-discovery
   printf '%s\tDF\n' "$SECTION"
   # Local filesystems worth reporting, from /proc/mounts. Four filters, each
   # removing a category that is not "storage a job can fill up":
@@ -313,6 +323,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
   ' /proc/mounts 2>/dev/null | head -24)
 
   if [ -n "$LOCAL_MOUNTS" ]; then
+    probe_stage local-disk-df
     printf '%s\n' "$LOCAL_MOUNTS" | while IFS= read -r _mp; do
       [ -z "$_mp" ] && continue
       df -P -k -- "$_mp" 2>/dev/null | awk -v want="$_mp" '
@@ -327,6 +338,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
   # living on the / volume) are measured individually, so they can be tracked
   # separately. Paths that do not exist are reported rather than dropped.
   if [ -n "$CONFIGURED_DISKS" ]; then
+    probe_stage configured-disk-df
     printf '%s\n' "$CONFIGURED_DISKS" | while IFS= read -r p; do
       [ -z "$p" ] && continue
       if printf '%s\n' "$LOCAL_MOUNTS" | grep -Fxq -- "$p"; then
@@ -361,6 +373,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
   # only way to tell "this machine failed to mount /share" apart from "this
   # machine has no /share configured" -- an auto-discovered list alone would
   # simply be silent in the failure case.
+  probe_stage network-mount-check
   printf '%s\tNETMOUNT\n' "$SECTION"
   {
     [ -n "$CONFIGURED_NET" ] && printf '%s\n' "$CONFIGURED_NET"
@@ -399,6 +412,7 @@ NET_FSTYPES='^(nfs|nfs4|cifs|smbfs|glusterfs|ceph|lustre|afs|9p|davfs|ncpfs|coda
     fi
   done
 
+  probe_stage json-output
   printf '%s\tGPU\n' "$SECTION"
   printf '%s\n' "$GPU_CSV"
 
@@ -788,4 +802,4 @@ END {
   for (i = 1; i <= nerr; i++) printf "%s%s", (i > 1 ? "," : ""), str(errors[i])
   printf "]\n}\n"
 }
-'
+' && probe_stage complete
