@@ -36,6 +36,11 @@ const COLUMN_ADDITIONS = [
   ['gpu_sample', 'pstate', 'TEXT'],
   ['gpu_sample', 'bus_id', 'TEXT'],
   ['hosts', 'gpu_name', 'TEXT'],
+  ['host_sample', 'credited_ms', 'INTEGER'],
+  ['host_sample', 'peak_slot_ts', 'INTEGER'],
+  ['usage_rollup', 'cost_yuan', 'REAL NOT NULL DEFAULT 0'],
+  ['usage_rollup', 'effective_cost_yuan', 'REAL NOT NULL DEFAULT 0'],
+  ['usage_rollup', 'unpriced_gpu_seconds', 'REAL NOT NULL DEFAULT 0'],
 ];
 
 export function createSchema(db) {
@@ -82,7 +87,9 @@ export function createSchema(db) {
         swap_used_mib  REAL,
         uptime_s       INTEGER,
         n_gpus         INTEGER,
-        driver_version TEXT
+        driver_version TEXT,
+        credited_ms    INTEGER,
+        peak_slot_ts   INTEGER
       );
       -- (host_id, ts) is a covering index for the "latest timestamp per host"
       -- lookup on startup, so it stays.
@@ -197,6 +204,11 @@ export function createSchema(db) {
         mem_mib_seconds REAL    NOT NULL DEFAULT 0,
         peak_gpus       INTEGER NOT NULL DEFAULT 0,
         peak_mem_mib    REAL    NOT NULL DEFAULT 0,
+        -- Cost is accrued at write time using the rate active for this sample.
+        -- Rate-card changes therefore affect future usage only.
+        cost_yuan             REAL NOT NULL DEFAULT 0,
+        effective_cost_yuan   REAL NOT NULL DEFAULT 0,
+        unpriced_gpu_seconds  REAL NOT NULL DEFAULT 0,
         samples         INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (bucket_ts, host_id, username)
       );
@@ -253,4 +265,5 @@ export function migrateIndexes(db) {
   db.exec('DROP INDEX IF EXISTS idx_gpu_sample_uuid');
   db.exec('CREATE INDEX IF NOT EXISTS idx_gpu_sample_prune ON gpu_sample(ts)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_host_sample_prune ON host_sample(ts)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_host_sample_peak_slot ON host_sample(peak_slot_ts, ts, host_id) WHERE peak_slot_ts IS NOT NULL');
 }

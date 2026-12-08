@@ -927,11 +927,11 @@ export function ProcTable({ gpu }: { gpu: Gpu }) {
         ),
     },
     {
-      // Cumulative occupancy cost of this process: elapsed card-time x the
-      // model rate. Shared cards count each process separately -- a rough
-      // research-compute indicator, not a bill. Unpriced models stay 未定价.
+      // This per-process figure is an estimate based on elapsed time. Shared
+      // cards can show an estimate for each process; the official account is
+      // the persisted occupancy total on the usage page.
       title: (
-        <Tooltip title="按进程运行时长估算,不等于账单,同卡多进程不重复计费。正式占用成本见「用量」页。">
+        <Tooltip title="按单个进程运行时长估算；共享卡上的多个进程会分别显示此估算。课题组正式占用计费见「用量」页。">
           <span style={{ borderBottom: '1px dotted currentColor', cursor: 'help' }}>累计成本</span>
         </Tooltip>
       ),

@@ -19,7 +19,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import { loadConfig, serializeConfig } from './config.js';
-import { occupancyCost } from './db/index.js';
 import { priceOfGpuName } from './prices.js';
 import { SESSION_COOKIE, ACCESS_COOKIE, parseCookies } from './auth.js';
 
@@ -195,6 +194,7 @@ export function publicAdminConfig(config) {
       ssh: h.ssh,
       group: h.group ?? '',
       expect_gpus: h.expectGpus,
+      poll: h.poll ?? null,
       disks: h.disks,
       net_mounts: h.netMounts ?? [],
       note: h.note ?? '',
@@ -257,6 +257,7 @@ function saveConfig(config, editable) {
       label: h?.label ? String(h.label).trim() : null,
       ssh: String(h?.ssh ?? '').trim(),
       group: h?.group ? String(h.group).trim() : null,
+      poll: h?.poll === undefined ? config.hosts.find((host) => host.id === h?.id)?.poll : h.poll,
       expectGpus:
         h?.expect_gpus === null || h?.expect_gpus === undefined || h?.expect_gpus === ''
           ? null
@@ -583,26 +584,24 @@ export function createApi(app) {
           toTs: to,
           hostId: hostFilter,
         });
-        // Totals are summed across machines of different models, so cost is
-        // aggregated per (user, host) first and then folded into each user row.
+        // Historical charges are stored per (hour, host, user), so summing by
+        // host first preserves the rate each card-hour was billed at.
         const byUserHost = db.queryUsageByUserHost({ fromTs: from, toTs: to, hostId: hostFilter });
-        const hostGpuNames = db.loadHostGpuNames();
-        const priceOfName = (name) => priceOfGpuName(name, app.priceRates);
         const costByUser = new Map();
         for (const r of byUserHost) {
-          const model = hostGpuNames.get(r.host_id) ?? null;
-          const c = occupancyCost(r.gpu_seconds, r.sm_gpu_seconds, model, priceOfName);
           let acc = costByUser.get(r.username);
           if (!acc) {
             acc = { cost_yuan: 0, effective_cost_yuan: 0, unpriced_gpu_hours: 0, priced: false };
             costByUser.set(r.username, acc);
           }
-          if (c.cost_yuan != null) {
-            acc.cost_yuan += c.cost_yuan;
-            acc.effective_cost_yuan += c.effective_cost_yuan ?? 0;
+          const gpuSeconds = Number(r.gpu_seconds ?? 0);
+          const unpricedSeconds = Number(r.unpriced_gpu_seconds ?? 0);
+          if (gpuSeconds - unpricedSeconds > 1e-6) {
+            acc.cost_yuan += Number(r.cost_yuan ?? 0);
+            acc.effective_cost_yuan += Number(r.effective_cost_yuan ?? 0);
             acc.priced = true;
           }
-          acc.unpriced_gpu_hours += c.unpriced_gpu_hours;
+          acc.unpriced_gpu_hours += unpricedSeconds / 3600;
         }
         const priced = rows.map((row) => {
           const base = decorateUsage(row);
@@ -687,25 +686,30 @@ function decorateUsage(row) {
 }
 
 /**
- * Attach occupancy cost to time-series usage rows.
+ * Attach the persisted charge and current model metadata to usage rows.
  *
  * `hostFilter` covers the case where the query collapsed host_id (single-host
  * filter groups by user only); otherwise each row carries its own host.
  */
 function priceUsageRows(db, app, rows, hostFilter) {
   const hostGpuNames = db.loadHostGpuNames();
-  const priceOfName = (name) => priceOfGpuName(name, app.priceRates);
   return rows.map((row) => {
     const base = decorateUsage(row);
     const hostId = row.host_id ?? hostFilter;
     const model = hostId ? (hostGpuNames.get(hostId) ?? null) : null;
-    const cost = occupancyCost(row.gpu_seconds, row.sm_gpu_seconds, model, priceOfName);
+    const currentPrice = model ? priceOfGpuName(model, app.priceRates) : null;
+    const gpuSeconds = Number(row.gpu_seconds ?? 0);
+    const unpricedSeconds = Number(row.unpriced_gpu_seconds ?? 0);
+    const hasPricedUsage = gpuSeconds - unpricedSeconds > 1e-6;
+    const pricedZeroUsage = gpuSeconds === 0 && currentPrice !== null;
+    const showCost = hasPricedUsage || pricedZeroUsage;
     return {
       ...base,
-      ...cost,
-      cost_yuan: cost.cost_yuan == null ? null : round2(cost.cost_yuan),
-      effective_cost_yuan: cost.effective_cost_yuan == null ? null : round2(cost.effective_cost_yuan),
-      unpriced_gpu_hours: Number(cost.unpriced_gpu_hours.toFixed(4)),
+      cost_yuan: showCost ? round2(Number(row.cost_yuan ?? 0)) : null,
+      effective_cost_yuan: showCost ? round2(Number(row.effective_cost_yuan ?? 0)) : null,
+      unpriced_gpu_hours: Number((unpricedSeconds / 3600).toFixed(4)),
+      gpu_model: model,
+      gpu_price: currentPrice,
     };
   });
 }

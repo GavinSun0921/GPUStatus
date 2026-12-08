@@ -4,7 +4,15 @@
  */
 
 export const HOUR_MS = 3600 * 1000;
-export const SCHEMA_VERSION = 1;
+export const PEAK_WINDOW_MS = 5000;
+export const SCHEMA_VERSION = 3;
+
+export function creditedSampleMs(ts, previousTs, intervalMs) {
+  if (previousTs == null) return 0;
+  const elapsed = ts - previousTs;
+  if (!Number.isFinite(elapsed) || elapsed <= 0) return 0;
+  return elapsed > intervalMs * 2 ? intervalMs : elapsed;
+}
 
 /** SQLite cannot bind NaN/Infinity/undefined; normalise them to NULL. */
 export function n(v) {

@@ -5,12 +5,10 @@
  * (semester, negotiated cloud quotes, new SKUs) and must not ride along with
  * machine edits or an admin-page save that rewrites the whole hosts document.
  *
- * Prices are applied at report time to the permanent occupied-GPU-hours
- * rollup. ONLY THE CURRENT RATES ARE EVER USED: this is an internal estimate
- * of research compute consumption, not real billing, so a rate change applies
- * to the whole history and old prices are discarded. Nothing cost-related is
- * stored in the database -- only the physical card-hours are. A model with no
- * entry stays unpriced rather than silently charging 0.
+ * Rates are applied as each occupied-GPU interval is written to the permanent
+ * usage rollup. The accrued amount is stored with the card-hours, so a rate
+ * change applies only to later usage. A model with no entry stays unpriced
+ * rather than silently charging 0.
  */
 
 import { existsSync, readFileSync } from 'node:fs';

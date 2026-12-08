@@ -2,10 +2,11 @@
  * Seed a small local DB so cost/usage UI can be verified without the 779MB history.
  * Not part of the product; used by the visual check.
  */
-import { Db, occupancyCost } from '../server/db/index.js';
+import { Db } from '../server/db/index.js';
 import { loadPrices, priceOfGpuName } from '../server/prices.js';
 
-const db = new Db('/tmp/gpustatus-visual/gpustatus.db', { intervalMs: 15000 });
+const { rates } = loadPrices();
+const db = new Db('/tmp/gpustatus-visual/gpustatus.db', { intervalMs: 15000, priceRates: rates });
 const models = {
   gpu14: 'NVIDIA GeForce RTX 3090',
   gpu16: 'NVIDIA GeForce RTX 4090',
@@ -50,8 +51,9 @@ for (const [id, user, cards, sm] of [
 const hour = Math.floor(now / 3600000) * 3600000;
 const ins = db.db.prepare(
   `INSERT INTO usage_rollup (bucket_ts, host_id, username, gpu_seconds, sm_gpu_seconds,
-     mem_mib_seconds, peak_gpus, peak_mem_mib, samples)
-   VALUES (?,?,?,?,?,?,?,?,1)`,
+     mem_mib_seconds, peak_gpus, peak_mem_mib,
+     cost_yuan, effective_cost_yuan, unpriced_gpu_seconds, samples)
+   VALUES (?,?,?,?,?,?,?,?,?,?,?,1)`,
 );
 for (const [h, u, g, s, m] of [
   ['gpu14', 'zhangxuanyu', 3600 * 200, 3600 * 170, 3600 * 80000],
@@ -60,7 +62,13 @@ for (const [h, u, g, s, m] of [
   ['gpu19', 'luzhicheng', 3600 * 90, 3600 * 10, 3600 * 200000],
   ['gpu20', 'jinboning', 3600 * 30, 3600 * 24, 3600 * 150000],
 ]) {
-  ins.run(hour, h, u, g, s, m, Math.max(1, Math.round(g / 3600 / 4)), m / 3600);
+  const rate = priceOfGpuName(models[h], rates);
+  ins.run(
+    hour, h, u, g, s, m, Math.max(1, Math.round(g / 3600 / 4)), m / 3600,
+    rate === null ? 0 : g / 3600 * rate,
+    rate === null ? 0 : s / 3600 * rate,
+    rate === null ? g : 0,
+  );
 }
 const peak = db.db.prepare('INSERT OR REPLACE INTO usage_peak (bucket_ts, username, peak_gpus) VALUES (?,?,?)');
 for (const [u, p] of [['zhangxuanyu', 4], ['maoyuxin', 8], ['heyuting', 2], ['luzhicheng', 8], ['jinboning', 6]]) {
@@ -68,12 +76,11 @@ for (const [u, p] of [['zhangxuanyu', 4], ['maoyuxin', 8], ['heyuting', 2], ['lu
 }
 
 const names = db.loadHostGpuNames();
-const book = loadPrices();
 let cost = 0;
 for (const r of db.queryUsageByUserHost({ fromTs: now - 30 * 86400000, toTs: now + 86400000 })) {
-  const c = occupancyCost(r.gpu_seconds, r.sm_gpu_seconds, names.get(r.host_id), (n) => priceOfGpuName(n, book.rates));
-  console.log(r.username, r.host_id, c);
-  cost += c.cost_yuan ?? 0;
+  const charge = r.gpu_seconds > r.unpriced_gpu_seconds ? r.cost_yuan : null;
+  console.log(r.username, r.host_id, { cost_yuan: charge, unpriced_gpu_seconds: r.unpriced_gpu_seconds });
+  cost += charge ?? 0;
 }
 console.log('total cost', cost, 'models', Object.fromEntries(names));
 db.close();

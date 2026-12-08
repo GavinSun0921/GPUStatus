@@ -7,7 +7,7 @@
  * unconditionally on every boot.
  */
 
-import { HOUR_MS, THROTTLE_BAD_BITS, aggregateUserUsage } from './helpers.js';
+import { HOUR_MS, PEAK_WINDOW_MS, THROTTLE_BAD_BITS, aggregateUserUsage, creditedSampleMs } from './helpers.js';
 
 /**
  * Fill `hosts.gpu_name` from the newest raw GPU sample still on disk.
@@ -29,6 +29,52 @@ export function backfillHostGpuNames(db) {
         WHERE gpu_name IS NULL`,
     )
     .run().changes;
+}
+
+/**
+ * Preserve the amounts the old report showed when upgrading to accrued costs.
+ * Legacy rows contain card-hours but no rate history, so the rate card active
+ * at this one-time migration is their baseline. Later rate changes only price
+ * newly written card-seconds.
+ */
+export function backfillUsageCosts(db, rates = {}) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const marker = db.prepare('SELECT value FROM meta WHERE key = ?').get('usage_cost_baseline_v1');
+    if (marker) {
+      db.exec('COMMIT');
+      return 0;
+    }
+
+    const rows = db.prepare(
+      `SELECT r.rowid AS rollup_id, r.gpu_seconds, r.sm_gpu_seconds, h.gpu_name
+         FROM usage_rollup r
+         LEFT JOIN hosts h ON h.id = r.host_id`,
+    ).all();
+    const update = db.prepare(
+      `UPDATE usage_rollup
+          SET cost_yuan = ?, effective_cost_yuan = ?, unpriced_gpu_seconds = ?
+        WHERE rowid = ?`,
+    );
+    for (const row of rows) {
+      const candidate = row.gpu_name ? rates?.[row.gpu_name] : null;
+      const price = Number.isFinite(candidate) && candidate >= 0 ? candidate : null;
+      const gpuSeconds = Number(row.gpu_seconds);
+      const smGpuSeconds = Number(row.sm_gpu_seconds);
+      update.run(
+        price === null ? 0 : (gpuSeconds / 3600) * price,
+        price === null ? 0 : (smGpuSeconds / 3600) * price,
+        price === null ? gpuSeconds : 0,
+        row.rollup_id,
+      );
+    }
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('usage_cost_baseline_v1', 'done');
+    db.exec('COMMIT');
+    return rows.length;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 /**
@@ -203,17 +249,22 @@ export function repairTruncatedUsernames(db) {
       // violate the primary key or silently drop one side's GPU-hours.
       db.prepare(
         `INSERT INTO usage_rollup (bucket_ts, host_id, username, gpu_seconds,
-               sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib, samples)
+               sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib,
+               cost_yuan, effective_cost_yuan, unpriced_gpu_seconds, samples)
              SELECT bucket_ts, host_id, ?, gpu_seconds, sm_gpu_seconds, mem_mib_seconds,
-                    peak_gpus, peak_mem_mib, samples
+                    peak_gpus, peak_mem_mib, cost_yuan, effective_cost_yuan,
+                    unpriced_gpu_seconds, samples
                FROM usage_rollup WHERE username = ?
              ON CONFLICT(bucket_ts, host_id, username) DO UPDATE SET
                gpu_seconds     = gpu_seconds + excluded.gpu_seconds,
                sm_gpu_seconds  = sm_gpu_seconds + excluded.sm_gpu_seconds,
                mem_mib_seconds = mem_mib_seconds + excluded.mem_mib_seconds,
-               peak_gpus       = MAX(peak_gpus, excluded.peak_gpus),
-               peak_mem_mib    = MAX(peak_mem_mib, excluded.peak_mem_mib),
-               samples         = samples + excluded.samples`,
+                peak_gpus       = MAX(peak_gpus, excluded.peak_gpus),
+                peak_mem_mib    = MAX(peak_mem_mib, excluded.peak_mem_mib),
+                cost_yuan       = cost_yuan + excluded.cost_yuan,
+                effective_cost_yuan = effective_cost_yuan + excluded.effective_cost_yuan,
+                unpriced_gpu_seconds = unpriced_gpu_seconds + excluded.unpriced_gpu_seconds,
+                samples         = samples + excluded.samples`,
       ).run(full, bad);
       db.prepare('DELETE FROM usage_rollup WHERE username = ?').run(bad);
     }
@@ -285,17 +336,22 @@ export function repairContainerUids(db) {
       db.prepare('UPDATE proc_sample SET username = ? WHERE username = ?').run(full, bad);
       db.prepare(
         `INSERT INTO usage_rollup (bucket_ts, host_id, username, gpu_seconds,
-               sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib, samples)
+               sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib,
+               cost_yuan, effective_cost_yuan, unpriced_gpu_seconds, samples)
              SELECT bucket_ts, host_id, ?, gpu_seconds, sm_gpu_seconds, mem_mib_seconds,
-                    peak_gpus, peak_mem_mib, samples
+                    peak_gpus, peak_mem_mib, cost_yuan, effective_cost_yuan,
+                    unpriced_gpu_seconds, samples
                FROM usage_rollup WHERE username = ?
              ON CONFLICT(bucket_ts, host_id, username) DO UPDATE SET
                gpu_seconds     = gpu_seconds + excluded.gpu_seconds,
                sm_gpu_seconds  = sm_gpu_seconds + excluded.sm_gpu_seconds,
                mem_mib_seconds = mem_mib_seconds + excluded.mem_mib_seconds,
-               peak_gpus       = MAX(peak_gpus, excluded.peak_gpus),
-               peak_mem_mib    = MAX(peak_mem_mib, excluded.peak_mem_mib),
-               samples         = samples + excluded.samples`,
+                peak_gpus       = MAX(peak_gpus, excluded.peak_gpus),
+                peak_mem_mib    = MAX(peak_mem_mib, excluded.peak_mem_mib),
+                cost_yuan       = cost_yuan + excluded.cost_yuan,
+                effective_cost_yuan = effective_cost_yuan + excluded.effective_cost_yuan,
+                unpriced_gpu_seconds = unpriced_gpu_seconds + excluded.unpriced_gpu_seconds,
+                samples         = samples + excluded.samples`,
       ).run(full, bad);
       db.prepare('DELETE FROM usage_rollup WHERE username = ?').run(bad);
 
@@ -329,15 +385,33 @@ export function backfillUsagePeak(db) {
 
   db.exec('PRAGMA temp_store = MEMORY');
   db.exec(`
+      WITH observations AS (
+        SELECT peak_slot_ts, CAST(ts / ${PEAK_WINDOW_MS} AS INTEGER) * ${PEAK_WINDOW_MS} AS observed_at,
+               host_id, MIN(ts) AS ts
+        FROM host_sample WHERE peak_slot_ts IS NOT NULL
+        GROUP BY peak_slot_ts, observed_at, host_id
+      ),
+      observed_cards AS (
+        SELECT p.ts AS observed_at, NULL AS peak_slot_ts, p.username, p.host_id,
+               CASE WHEN h.credited_ms IS NOT NULL THEN p.host_id END AS standalone_host,
+               COALESCE(p.gpu_uuid, CAST(p.gpu_index AS TEXT)) AS gpu
+        FROM proc_sample p
+        LEFT JOIN host_sample h ON h.host_id = p.host_id AND h.ts = p.ts
+        WHERE p.username IS NOT NULL AND COALESCE(p.gpu_uuid, p.gpu_index) IS NOT NULL
+        UNION ALL
+        SELECT o.observed_at, o.peak_slot_ts, p.username, p.host_id, NULL AS standalone_host,
+               COALESCE(p.gpu_uuid, CAST(p.gpu_index AS TEXT)) AS gpu
+        FROM observations o JOIN proc_sample p ON p.host_id = o.host_id AND p.ts = o.ts
+        WHERE p.username IS NOT NULL AND COALESCE(p.gpu_uuid, p.gpu_index) IS NOT NULL
+      )
       INSERT INTO usage_peak (bucket_ts, username, peak_gpus)
-      SELECT CAST(ts / ${HOUR_MS} AS INTEGER) * ${HOUR_MS} AS bucket,
+      SELECT CAST(observed_at / ${HOUR_MS} AS INTEGER) * ${HOUR_MS} AS bucket,
              username,
              MAX(n)
         FROM (
-          SELECT ts, username, COUNT(*) AS n
-            FROM (SELECT DISTINCT ts, host_id, gpu_index, username
-                    FROM proc_sample WHERE username IS NOT NULL)
-           GROUP BY ts, username
+          SELECT observed_at, username, COUNT(*) AS n
+          FROM (SELECT DISTINCT observed_at, peak_slot_ts, standalone_host, username, host_id, gpu FROM observed_cards)
+          GROUP BY observed_at, peak_slot_ts, standalone_host, username
         )
        GROUP BY bucket, username
       ON CONFLICT(bucket_ts, username) DO UPDATE SET
@@ -508,11 +582,12 @@ export function repairUnderstatedSm(db, getMeta, setMeta, intervalMs = 5000) {
     .map((r) => r.host_id);
 
   const qTs = db.prepare(
-    `SELECT DISTINCT ts FROM (
+    `SELECT stamps.ts, h.credited_ms FROM (
        SELECT ts FROM gpu_sample WHERE host_id = ? AND ts >= ?
        UNION
        SELECT ts FROM proc_sample WHERE host_id = ? AND ts >= ?
-     ) ORDER BY ts`,
+     ) stamps LEFT JOIN host_sample h ON h.host_id = ? AND h.ts = stamps.ts
+     GROUP BY stamps.ts ORDER BY stamps.ts`,
   );
   const qProc = db.prepare(
     `SELECT ts,
@@ -541,7 +616,7 @@ export function repairUnderstatedSm(db, getMeta, setMeta, intervalMs = 5000) {
   db.exec('BEGIN');
   try {
     for (const hostId of hosts) {
-      const stamps = qTs.all(hostId, oldest, hostId, oldest).map((r) => r.ts);
+      const stamps = qTs.all(hostId, oldest, hostId, oldest, hostId);
       if (stamps.length === 0) continue;
 
       const procsByTs = new Map();
@@ -568,10 +643,8 @@ export function repairUnderstatedSm(db, getMeta, setMeta, intervalMs = 5000) {
       // back-filled as if the cards had been busy the whole time.
       const acc = new Map();
       let prev = null;
-      for (const ts of stamps) {
-        let dtMs = prev == null ? 0 : ts - prev;
-        if (!Number.isFinite(dtMs) || dtMs < 0) dtMs = 0;
-        if (dtMs > intervalMs * 2) dtMs = intervalMs;
+      for (const { ts, credited_ms: storedMs } of stamps) {
+        const dtMs = storedMs ?? creditedSampleMs(ts, prev, intervalMs);
         prev = ts;
         const dtS = dtMs / 1000;
         if (dtS <= 0) continue;

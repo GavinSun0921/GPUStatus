@@ -11,7 +11,11 @@ import { HOUR_MS } from './helpers.js';
  */
 export function loadPrevTimestamps(db) {
   const map = new Map();
-  for (const row of db.prepare('SELECT host_id, MAX(ts) AS ts FROM host_sample GROUP BY host_id').all()) {
+  for (const row of db.prepare(`
+    SELECT s.host_id, MAX(s.ts) AS ts FROM host_sample s JOIN hosts h ON h.id = s.host_id
+    WHERE h.last_error IS NULL
+    GROUP BY s.host_id
+  `).all()) {
     map.set(row.host_id, Number(row.ts));
   }
   return map;
@@ -29,49 +33,6 @@ export function loadHostGpuNames(db) {
     if (row.gpu_name) map.set(row.id, row.gpu_name);
   }
   return map;
-}
-
-/**
- * Occupancy cost for a stretch of GPU-seconds on one host.
- *
- * `priceOfName` returns yuan per card-hour for a raw nvidia-smi name, or null
- * when the model has no configured rate. An unpriced model is never charged at
- * 0 -- its hours are reported as `unpriced_gpu_hours` so the gap is visible.
- */
-export function occupancyCost(gpuSeconds, smGpuSeconds, rawName, priceOfName) {
-  // Measurement invariant: a missing integral is NOT zero occupancy. Only a
-  // real 0 means "held no card-time"; null means we do not know, so cost stays
-  // null rather than silently charging 0 yuan.
-  if (gpuSeconds == null) {
-    return {
-      cost_yuan: null,
-      effective_cost_yuan: null,
-      unpriced_gpu_hours: 0,
-      gpu_model: rawName ?? null,
-      gpu_price: rawName ? priceOfName(rawName) : null,
-    };
-  }
-  const gpuHours = gpuSeconds / 3600;
-  const effectiveHours = smGpuSeconds == null ? null : smGpuSeconds / 3600;
-  const price = rawName ? priceOfName(rawName) : null;
-  if (price == null) {
-    return {
-      cost_yuan: null,
-      effective_cost_yuan: null,
-      unpriced_gpu_hours: gpuHours,
-      gpu_model: rawName ?? null,
-      gpu_price: null,
-    };
-  }
-  // Full precision here; callers that sum across hosts must not inherit a
-  // premature 2-decimal rounding before the final total.
-  return {
-    cost_yuan: gpuHours * price,
-    effective_cost_yuan: effectiveHours == null ? null : effectiveHours * price,
-    unpriced_gpu_hours: 0,
-    gpu_model: rawName,
-    gpu_price: price,
-  };
 }
 
 /**
@@ -106,6 +67,9 @@ export function queryUsage(db, { fromTs, toTs, hostId = null, username = null, b
                SUM(mem_mib_seconds) AS mem_mib_seconds,
                MAX(peak_gpus)       AS peak_gpus,
                MAX(peak_mem_mib)    AS peak_mem_mib,
+               SUM(cost_yuan)       AS cost_yuan,
+               SUM(effective_cost_yuan) AS effective_cost_yuan,
+               SUM(unpriced_gpu_seconds) AS unpriced_gpu_seconds,
                SUM(samples)         AS samples
         FROM usage_rollup
         WHERE ${where.join(' AND ')}
@@ -126,7 +90,10 @@ export function queryUsageByUserHost(db, { fromTs, toTs, hostId = null }) {
     .prepare(
       `SELECT username, host_id,
               SUM(gpu_seconds)     AS gpu_seconds,
-              SUM(sm_gpu_seconds)  AS sm_gpu_seconds
+              SUM(sm_gpu_seconds)  AS sm_gpu_seconds,
+              SUM(cost_yuan)       AS cost_yuan,
+              SUM(effective_cost_yuan) AS effective_cost_yuan,
+              SUM(unpriced_gpu_seconds) AS unpriced_gpu_seconds
          FROM usage_rollup
         WHERE ${where.join(' AND ')}
         GROUP BY username, host_id`,

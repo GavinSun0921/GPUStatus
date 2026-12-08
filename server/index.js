@@ -12,13 +12,15 @@
 
 import { createServer } from 'node:http';
 import { watch, createReadStream, existsSync, statSync } from 'node:fs';
-import { extname, join, normalize, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, normalize, resolve, sep } from 'node:path';
 
 import { loadConfig, resolveHostLabel } from './config.js';
 import { loadPrices, DEFAULT_PRICES_PATH } from './prices.js';
 import { Auth, generateSecret, ACCESS_COOKIE } from './auth.js';
 import { Db } from './db/index.js';
+import { PEAK_WINDOW_MS } from './db/helpers.js';
 import { Collector } from './collector.js';
+import { PollScheduler, hostPollSettings } from './poll-scheduler.js';
 import { State } from './state.js';
 import { createApi } from './api.js';
 
@@ -70,12 +72,16 @@ if (config.usingExample) {
   log('');
 }
 log(`hosts         ${config.hosts.map((h) => h.id).join(', ')}`);
-log(`poll          every ${config.poll.intervalMs}ms (timeout ${config.poll.timeoutMs}ms)`);
+log(`poll          default ${config.poll.intervalMs}ms per host (timeout ${config.poll.timeoutMs}ms)`);
 log(`status        stale after ${config.poll.staleAfterMs}ms, down after ${config.poll.downAfterFailures} failures`);
 log(`access        ${config.access.password || config.access.passwordSha256 ? 'password required' : 'open (no access password)'}`);
 log(`admin         ${config.admin.password || config.admin.passwordSha256 ? 'password required' : 'disabled'}`);
 
-const db = new Db(config.db.path, { intervalMs: config.poll.intervalMs });
+let priceBook = loadPrices();
+const db = new Db(config.db.path, {
+  intervalMs: config.poll.intervalMs,
+  priceRates: priceBook.rates,
+});
 db.registerHosts(config.hosts);
 log(`database      ${db.filePath}`);
 
@@ -83,12 +89,11 @@ const collector = new Collector(config);
 const state = new State(config);
 
 // Standalone rate card, kept out of hosts.json so price edits never ride along
-// with machine edits. Applied at report time (see prices.js).
-let priceBook = loadPrices();
+// with machine edits. New usage is priced when its rollup is written.
 if (priceBook.usingExample) {
   log(`prices        using example rate card (copy ${priceBook.path} to config/prices.json)`);
 } else if (priceBook.missing) {
-  log(`prices        no config/prices.json -- cost columns will show 未定价`);
+  log(`prices        no config/prices.json -- newly recorded usage will be 未定价`);
 } else {
   log(`prices        ${Object.keys(priceBook.rates).length} rates from ${priceBook.path}`);
 }
@@ -125,6 +130,13 @@ state.setPriceRates(priceBook.rates);
 function applyConfig(next) {
   const previousIds = new Set(app.config.hosts.map((h) => h.id));
   const nextIds = new Set(next.hosts.map((h) => h.id));
+  const nextTargets = new Map(next.hosts.map((host) => [host.id, host.ssh]));
+  for (const host of app.config.hosts) {
+    if (nextTargets.get(host.id) !== host.ssh) {
+      collector.resetHost(host.id);
+      db.resetHost(host.id);
+    }
+  }
 
   app.config = next;
   collector.config = next;
@@ -133,6 +145,7 @@ function applyConfig(next) {
 
   state.applyConfig(next);
   db.registerHosts(next.hosts);
+  if (args.poll && !args.once && running) poller.configure(next);
 
   const added = [...nextIds].filter((id) => !previousIds.has(id));
   const removed = [...previousIds].filter((id) => !nextIds.has(id));
@@ -162,6 +175,7 @@ function watchPrices() {
         priceBook = loadPrices();
         app.priceRates = priceBook.rates;
         app.priceMeta = priceBook.meta;
+        db.setPriceRates(priceBook.rates);
         state.setPriceRates(priceBook.rates);
         log(
           `prices reloaded: ${Object.keys(priceBook.rates).length} rates` +
@@ -201,7 +215,8 @@ function watchConfig() {
   const path = app.config.configPath;
   let timer = null;
   try {
-    watch(path, () => {
+    watch(dirname(path), (_event, filename) => {
+      if (filename != null && filename !== basename(path)) return;
       clearTimeout(timer);
       timer = setTimeout(() => {
         try {
@@ -233,79 +248,78 @@ state.onTransition((transition, entry) => {
 
 const MAX_EVENT_HISTORY = 500;
 
-/** Poll every host in parallel and fold the results into state and storage. */
-async function pollCycle() {
-  const started = Date.now();
-  // Samples from every host in THIS cycle, gathered so the cross-machine
-  // simultaneity peak can be computed. It cannot be derived per host: a user on
-  // three machines is only knowable as one number when all three are in hand.
-  const collected = [];
-
-  await Promise.allSettled(
-    app.config.hosts.map(async (host) => {
-      const result = await collector.collect(host);
-
-      if (result.ok && result.sample) {
-        try {
-          // Resolve the display name from the hostname this very poll reported,
-          // so a newly added machine is named correctly on its first sample
-          // instead of showing a placeholder for a cycle.
-          db.recordSuccess(host.id, {
-            ...result.sample,
-            label: resolveHostLabel(host, result.sample.hostname, app.config.naming),
-          });
-          collected.push({ hostId: host.id, sample: result.sample });
-        } catch (err) {
-          // A storage failure must not be reported as a healthy host, but the UI
-          // should still show the freshly collected data.
-          log(`ERROR storing sample for ${host.id}: ${err.message}`);
-          db.recordEvent(Date.now(), host.id, 'storage_error', String(err.message).slice(0, 300));
-        }
-      } else {
-        try {
-          db.recordFailure(host.id, Date.now(), result.error ?? 'unknown error');
-        } catch (err) {
-          log(`ERROR recording failure for ${host.id}: ${err.message}`);
-        }
-      }
-
-      state.applyResult(host.id, result);
-      if (!result.ok) {
-        const stage = result.probeStage ? `; probe stage: ${result.probeStage}` : '';
-        log(`${host.id}: poll failed (${result.durationMs}ms) - ${result.error}${stage}`);
-      }
-    }),
-  );
-
-  try {
-    db.recordCyclePeaks(collected);
-  } catch (err) {
-    log(`ERROR recording simultaneous peaks: ${err.message}`);
-  }
-
-  state.cycleComplete();
-  return Date.now() - started;
-}
-
 // -------------------------------------------------------------- pollers -----
-let pollTimer = null;
+let snapshotTimer = null;
 let statusTimer = null;
 let pruneTimer = null;
 let running = true;
+const onceController = new AbortController();
 
-async function pollLoop() {
-  if (!running) return;
-  let elapsed = 0;
-  try {
-    elapsed = await pollCycle();
-  } catch (err) {
-    log(`ERROR poll cycle failed: ${err.message}`);
+function acceptPoll(host, result, poll) {
+  if (result.ok && result.sample) {
+    try {
+      const peakSlotTs = Number.isFinite(result.startedAt)
+        ? Math.floor(result.startedAt / PEAK_WINDOW_MS) * PEAK_WINDOW_MS
+        : null;
+      const stored = db.recordSuccess(host.id, {
+        ...result.sample,
+        label: resolveHostLabel(host, result.sample.hostname, app.config.naming),
+      }, { intervalMs: poll.intervalMs, peakSlotTs });
+      if (!stored) return;
+    } catch (err) {
+      db.resetHost(host.id);
+      log(`ERROR storing sample for ${host.id}: ${err.message}`);
+      try {
+        db.recordEvent(Date.now(), host.id, 'storage_error', String(err.message).slice(0, 300));
+      } catch (eventError) {
+        log(`ERROR recording storage error for ${host.id}: ${eventError.message}`);
+      }
+    }
+  } else {
+    const stage = result.probeStage ? `; probe stage: ${result.probeStage}` : '';
+    const error = `${result.error ?? 'unknown error'}${stage}`;
+    try {
+      db.recordFailure(host.id, Date.now(), error);
+    } catch (err) {
+      log(`ERROR recording failure for ${host.id}: ${err.message}`);
+    }
+    log(`${host.id}: poll failed (${result.durationMs}ms) - ${error}`);
+    result = { ...result, error };
   }
-  if (!running) return;
-  // Schedule after completion rather than on a fixed interval: a slow cycle
-  // must not let the next one start on top of it.
-  const delay = Math.max(50, app.config.poll.intervalMs - elapsed);
-  pollTimer = setTimeout(pollLoop, delay);
+  state.applyResult(host.id, result);
+  state.markPollCompleted();
+}
+
+function reportPollError(host, error) {
+  log(`ERROR processing poll for ${host.id}: ${error.message}`);
+}
+
+const poller = new PollScheduler({
+  collect: (host, options) => collector.collect(host, options),
+  onResult(host, result, poll) {
+    acceptPoll(host, result, poll);
+    if (snapshotTimer !== null) return;
+    snapshotTimer = setTimeout(() => {
+      snapshotTimer = null;
+      state.notify('poll');
+    }, 500);
+  },
+  onError: reportPollError,
+});
+
+async function pollOnce() {
+  const started = Date.now();
+  const { signal } = onceController;
+  await Promise.all(app.config.hosts.map(async (host) => {
+    const poll = hostPollSettings(app.config.poll, host);
+    try {
+      const result = await collector.collect(host, { timeoutMs: poll.timeoutMs, signal });
+      if (!signal.aborted) acceptPoll(host, result, poll);
+    } catch (err) {
+      reportPollError(host, err);
+    }
+  }));
+  return Date.now() - started;
 }
 
 function prune() {
@@ -428,11 +442,15 @@ function shutdown(signal) {
   if (!running) return;
   running = false;
   log(`${signal} received, shutting down`);
-  clearTimeout(pollTimer);
+  clearTimeout(snapshotTimer);
   clearInterval(statusTimer);
   clearInterval(pruneTimer);
+  onceController.abort();
+  if (args.once) return; // The one-shot path closes SQLite after its probes settle.
+  const drained = poller.stop();
 
-  server.close(() => {
+  server.close(async () => {
+    await drained;
     try {
       db.close();
     } catch {
@@ -460,7 +478,7 @@ process.on('unhandledRejection', (err) => log(`WARN unhandled rejection: ${err}`
 // ---------------------------------------------------------------- start -----
 if (args.once) {
   // Smoke-test mode: one cycle, human-readable summary, no server.
-  const elapsed = await pollCycle();
+  const elapsed = await pollOnce();
   const snapshot = state.buildSnapshot();
   for (const host of snapshot.hosts) {
     const gpus = host.gpus.map((g) => `${g.index}:${g.util ?? '-'}%`).join(' ');
@@ -491,7 +509,7 @@ server.listen(config.server.port, config.server.bind, () => {
 });
 
 if (args.poll) {
-  pollLoop();
+  poller.configure(app.config);
   // Recompute statuses on a timer so a wedged poller still turns hosts yellow.
   // Transitions are logged via state.onTransition(); the UI only needs a push
   // when the picture actually changed.

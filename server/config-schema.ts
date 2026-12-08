@@ -47,6 +47,13 @@ const intAtLeast = (min: number) =>
 const nonEmptyString = (label: string) =>
   z.string({ error: `缺少 ${label}` }).trim().min(1, `${label} 不能为空`);
 
+const RawPollSchema = z.looseObject({
+  interval_ms: intAtLeast(500).nullish(),
+  timeout_ms: intAtLeast(1000).nullish(),
+  stale_after_ms: intAtLeast(1000).nullish(),
+  down_after_failures: intAtLeast(1).nullish(),
+});
+
 export const RawHostSchema = z.looseObject({
   id: nonEmptyString('id')
     .refine(
@@ -57,6 +64,7 @@ export const RawHostSchema = z.looseObject({
   label: z.string({ error: 'label 必须是字符串' }).nullish(),
   group: z.string({ error: 'group 必须是字符串' }).nullish(),
   expect_gpus: intAtLeast(0).nullish(),
+  poll: RawPollSchema.nullish(),
   /**
    * Three distinct states, and the difference matters:
    *   key absent  -> never configured, so show EVERY discovered filesystem
@@ -89,14 +97,7 @@ export const RawConfigSchema = z
         web_dist: z.string({ error: 'web_dist 必须是字符串' }).nullish(),
       })
       .nullish(),
-    poll: z
-      .looseObject({
-        interval_ms: intAtLeast(500).nullish(),
-        timeout_ms: intAtLeast(1000).nullish(),
-        stale_after_ms: intAtLeast(1000).nullish(),
-        down_after_failures: intAtLeast(1).nullish(),
-      })
-      .nullish(),
+    poll: RawPollSchema.nullish(),
     ssh: z
       .looseObject({
         user: z.string({ error: 'user 必须是字符串' }).nullish(),

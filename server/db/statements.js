@@ -18,6 +18,7 @@ export function createStatements(db) {
           grp = excluded.grp, expect_gpus = excluded.expect_gpus`),
 
     markAttempt: db.prepare('UPDATE hosts SET last_attempt = ? WHERE id = ?'),
+    getHostGpuName: db.prepare('SELECT gpu_name FROM hosts WHERE id = ?'),
     // gpu_name is COALESCEd: a sample with no cards (nvidia-smi down) must not
     // blank the model we already know, or cost would lose its price key.
     markOk: db.prepare(`
@@ -25,12 +26,13 @@ export function createStatements(db) {
           driver_version = ?, label = COALESCE(?, label), gpu_name = COALESCE(?, gpu_name)
         WHERE id = ?`),
     markError: db.prepare('UPDATE hosts SET last_error = ? WHERE id = ?'),
+    latestHostSample: db.prepare('SELECT MAX(ts) AS ts FROM host_sample WHERE host_id = ?'),
 
     insHostSample: db.prepare(`
         INSERT INTO host_sample (ts, host_id, cpu_pct, iowait_pct, ncpu, load1, load5, load15,
           running_procs, mem_total_mib, mem_used_mib, mem_avail_mib, mem_pct,
-          swap_total_mib, swap_used_mib, uptime_s, n_gpus, driver_version)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
+          swap_total_mib, swap_used_mib, uptime_s, n_gpus, driver_version, credited_ms, peak_slot_ts)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`),
 
     insGpuSample: db.prepare(`
         INSERT INTO gpu_sample (ts, host_id, gpu_index, gpu_uuid, gpu_name, util_pct,
@@ -76,20 +78,37 @@ export function createStatements(db) {
 
     upsertRollup: db.prepare(`
         INSERT INTO usage_rollup (bucket_ts, host_id, username, gpu_seconds,
-          sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib, samples)
-        VALUES (?,?,?,?,?,?,?,?,1)
+          sm_gpu_seconds, mem_mib_seconds, peak_gpus, peak_mem_mib,
+          cost_yuan, effective_cost_yuan, unpriced_gpu_seconds, samples)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,1)
         ON CONFLICT(bucket_ts, host_id, username) DO UPDATE SET
           gpu_seconds     = gpu_seconds     + excluded.gpu_seconds,
           sm_gpu_seconds  = sm_gpu_seconds  + excluded.sm_gpu_seconds,
           mem_mib_seconds = mem_mib_seconds + excluded.mem_mib_seconds,
           peak_gpus       = MAX(peak_gpus,       excluded.peak_gpus),
           peak_mem_mib    = MAX(peak_mem_mib,    excluded.peak_mem_mib),
+          cost_yuan      = cost_yuan      + excluded.cost_yuan,
+          effective_cost_yuan = effective_cost_yuan + excluded.effective_cost_yuan,
+          unpriced_gpu_seconds = unpriced_gpu_seconds + excluded.unpriced_gpu_seconds,
           samples         = samples + 1`),
 
     upsertPeak: db.prepare(`
         INSERT INTO usage_peak (bucket_ts, username, peak_gpus) VALUES (?,?,?)
         ON CONFLICT(bucket_ts, username) DO UPDATE SET
           peak_gpus = MAX(peak_gpus, excluded.peak_gpus)`),
+    sampledPeak: db.prepare(`
+        WITH observations AS (
+          SELECT host_id, MIN(ts) AS ts FROM host_sample
+          WHERE peak_slot_ts = ? AND ts >= ? AND ts < ?
+          GROUP BY host_id
+        )
+        SELECT username, COUNT(*) AS cards
+        FROM (
+          SELECT DISTINCT p.username, p.host_id, COALESCE(p.gpu_uuid, CAST(p.gpu_index AS TEXT))
+          FROM observations o JOIN proc_sample p ON p.host_id = o.host_id AND p.ts = o.ts
+          WHERE p.username IS NOT NULL AND COALESCE(p.gpu_uuid, p.gpu_index) IS NOT NULL
+        )
+        GROUP BY username`),
 
     insEvent: db.prepare('INSERT INTO events (ts, host_id, kind, message) VALUES (?,?,?,?)'),
     pruneHost: db.prepare('DELETE FROM host_sample WHERE ts < ?'),

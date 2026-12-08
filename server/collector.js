@@ -331,10 +331,10 @@ export class Collector {
    * Run the probe against one host. Never throws: a failure is a result, because
    * an unreachable host is a normal, expected state that the UI must display.
    */
-  probeHost(host) {
+  probeHost(host, { timeoutMs = this.timeoutMs, signal } = {}) {
     const startedAt = Date.now();
+    if (signal?.aborted) return Promise.resolve({ ok: false, error: 'probe cancelled', durationMs: 0, startedAt });
     const args = this.buildSshArgs(host);
-    const timeoutMs = this.timeoutMs;
 
     return new Promise((resolvePromise) => {
       let child;
@@ -362,6 +362,7 @@ export class Collector {
       const cleanup = () => {
         clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
+        signal?.removeEventListener('abort', terminate);
       };
 
       const finish = (result) => {
@@ -375,6 +376,7 @@ export class Collector {
       };
 
       const terminate = () => {
+        if (killTimer) return;
         child.kill('SIGTERM');
         // SIGTERM may not interrupt a hung tcp read, so escalate.
         killTimer = setTimeout(() => {
@@ -390,6 +392,7 @@ export class Collector {
         timedOut = true;
         terminate();
       }, timeoutMs);
+      signal?.addEventListener('abort', terminate, { once: true });
 
       child.stdout.on('data', (chunk) => {
         if (settled) return;
@@ -476,8 +479,9 @@ export class Collector {
   }
 
   /** Probe a host and derive the normalised sample in one step. */
-  async collect(host) {
-    const result = await this.probeHost(host);
+  async collect(host, options) {
+    const result = await this.probeHost(host, options);
+    if (options?.signal?.aborted) return { ...result, ok: false, error: 'probe cancelled', sample: null };
     if (!result.ok) return { ...result, sample: null };
 
     const prevCpu = this.prevCpu.get(host.id) ?? null;
@@ -490,5 +494,9 @@ export class Collector {
 
     if (sample.ticks) this.prevCpu.set(host.id, { ticks: sample.ticks });
     return { ...result, sample };
+  }
+
+  resetHost(hostId) {
+    this.prevCpu.delete(hostId);
   }
 }

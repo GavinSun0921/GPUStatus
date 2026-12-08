@@ -36,6 +36,7 @@ import {
   repairTruncatedUsernames,
   repairContainerUids,
   repairUnderstatedSm,
+  backfillUsageCosts,
 } from './repairs.js';
 import * as q from './queries.js';
 import { createStatements } from './statements.js';
@@ -43,14 +44,13 @@ import { addMissingColumns, createSchema, migrateIndexes } from './schema.js';
 import * as w from './writes.js';
 
 export { aggregateUserUsage, HOUR_MS, SCHEMA_VERSION, THROTTLE_BAD_BITS, n, s } from './helpers.js';
-export { occupancyCost } from './queries.js';
-
 export class Db {
-  constructor(filePath, { intervalMs = 5000 } = {}) {
+  constructor(filePath, { intervalMs = 5000, priceRates = {} } = {}) {
     if (filePath !== ':memory:') mkdirSync(dirname(filePath), { recursive: true });
     this.db = new Database(filePath);
     this.filePath = filePath;
     this.intervalMs = intervalMs;
+    this.priceRates = priceRates;
 
     // WAL keeps the poller writing while the API reads. NORMAL synchronous mode
     // is the right durability/speed trade-off for monitoring data.
@@ -90,6 +90,7 @@ export class Db {
     const backfilled = backfillHostHourly(this.db);
     if (backfilled > 0) this.backfilledHours = backfilled;
     backfillHostGpuNames(this.db);
+    backfillUsageCosts(this.db, this.priceRates);
 
     this.stmt = createStatements(this.db);
     this.prevTs = q.loadPrevTimestamps(this.db);
@@ -110,15 +111,20 @@ export class Db {
   }
 
   recordFailure(hostId, ts, error) {
+    this.resetHost(hostId);
     w.recordFailure(this.stmt, hostId, ts, error);
   }
 
-  recordSuccess(hostId, sample) {
-    w.recordSuccess(this.db, this.stmt, this.prevTs, this.intervalMs, hostId, sample);
+  resetHost(hostId) {
+    this.prevTs.delete(hostId);
   }
 
-  recordCyclePeaks(collected) {
-    w.recordCyclePeaks(this.db, this.stmt, collected);
+  recordSuccess(hostId, sample, { intervalMs = this.intervalMs, peakSlotTs } = {}) {
+    return w.recordSuccess(this.db, this.stmt, this.prevTs, intervalMs, this.priceRates, hostId, sample, peakSlotTs);
+  }
+
+  setPriceRates(rates) {
+    this.priceRates = rates ?? {};
   }
 
   /** Drop raw samples past the retention window. Rollups are never pruned. */

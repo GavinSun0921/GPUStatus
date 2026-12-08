@@ -7,6 +7,8 @@
  *    configurable window (default 7 days) and are then pruned.
  *  * `usage_rollup` keeps per-(hour, host, user) integrals FOREVER. Raw data is
  *    therefore disposable while year-end accounting survives.
+ *  * Cost amounts are accrued into the same rollup at write time. A later rate
+ *    change affects only newly recorded usage; unpriced card-seconds stay visible.
  *
  *    Three independent integrals are accumulated, because "usage" is ambiguous
  *    and each answers a different question:
@@ -27,7 +29,7 @@
  *    what makes pruning safe: no accounting information is ever discarded.
  */
 
-import { HOUR_MS, THROTTLE_BAD_BITS, aggregateUserUsage, n, s } from './helpers.js';
+import { HOUR_MS, PEAK_WINDOW_MS, THROTTLE_BAD_BITS, aggregateUserUsage, creditedSampleMs, n, s } from './helpers.js';
 
 export function registerHosts(stmt, hosts, now = Date.now()) {
   for (const h of hosts) {
@@ -53,67 +55,25 @@ export function recordFailure(stmt, hostId, ts, error) {
 }
 
 /**
- * Record, for each user, how many GPUs they held simultaneously this cycle.
- *
- * Called once per cycle with EVERY host's sample, because simultaneity is
- * only knowable when all machines are in hand at once -- that is exactly what
- * a per-host rollup cannot express.
- *
- * A machine that failed to answer contributes nothing this cycle; its users
- * are simply not counted here. That is safe because only the MAXIMUM over
- * time is kept, so a missing cycle can never lower the recorded peak.
- */
-export function recordCyclePeaks(db, stmt, collected) {
-  if (!collected || collected.length === 0) return;
-  const byUser = new Map();
-
-  for (const { hostId, sample } of collected) {
-    for (const proc of sample.procs ?? []) {
-      const username = proc.username ? String(proc.username) : null;
-      if (!username) continue;
-      // One card is identified by (machine, card index) -- the same card
-      // appearing in two processes must not be counted twice.
-      const card = `${hostId}:${proc.gpuIndex}`;
-      let cards = byUser.get(username);
-      if (!cards) {
-        cards = new Set();
-        byUser.set(username, cards);
-      }
-      cards.add(card);
-    }
-  }
-
-  const bucket = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
-  db.exec('BEGIN');
-  try {
-    for (const [username, cards] of byUser) {
-      stmt.upsertPeak.run(bucket, username, cards.size);
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-/**
  * Persist one successful poll: raw samples for the detail view plus the
  * permanent per-user rollup for accounting.
  *
  * All writes happen in a single transaction so a crash can never leave the
  * rollup disagreeing with the raw samples.
  */
-export function recordSuccess(db, stmt, prevTs, intervalMs, hostId, sample) {
+export function recordSuccess(db, stmt, prevTs, intervalMs, priceRates, hostId, sample, peakSlotTs) {
   const { ts, host, gpus, procs, uptimeS, driverVersion, hostname, label } = sample;
 
   // Credit at most two nominal intervals per sample. A gap (poller restart,
   // host rebooting) must not be back-filled as if the GPUs had been busy the
   // whole time -- under-counting an outage is far safer than inventing usage.
   const prev = prevTs.get(hostId);
-  let dtMs = prev === undefined ? 0 : ts - prev;
-  if (!Number.isFinite(dtMs) || dtMs < 0) dtMs = 0; // counter went backwards (host reboot)
-  if (dtMs > intervalMs * 2) dtMs = intervalMs;
+  const lastStored = prev ?? stmt.latestHostSample.get(hostId).ts;
+  if (lastStored != null && ts <= lastStored) return false;
+  const dtMs = creditedSampleMs(ts, prev, intervalMs);
   const dtS = dtMs / 1000;
+  const users = aggregateUserUsage(procs, gpus);
+  const bucketTs = Math.floor(ts / HOUR_MS) * HOUR_MS;
 
   db.exec('BEGIN');
   try {
@@ -122,7 +82,7 @@ export function recordSuccess(db, stmt, prevTs, intervalMs, hostId, sample) {
       n(host.cpuPct), n(host.iowaitPct), n(host.ncpu), n(host.load1), n(host.load5), n(host.load15),
       n(host.runningProcs), n(host.memTotalMib), n(host.memUsedMib), n(host.memAvailMib),
       n(host.memPct), n(host.swapTotalMib), n(host.swapUsedMib),
-      n(uptimeS), n(gpus.length), s(driverVersion),
+      n(uptimeS), n(gpus.length), s(driverVersion), dtMs, peakSlotTs ?? null,
     );
 
     for (const g of gpus) {
@@ -205,16 +165,44 @@ export function recordSuccess(db, stmt, prevTs, intervalMs, hostId, sample) {
     }
 
     if (dtS > 0) {
-      const bucketTs = Math.floor(ts / HOUR_MS) * HOUR_MS;
-      for (const u of aggregateUserUsage(procs, gpus)) {
+      // Homogeneous hosts: one model name and rate prices every card in the
+      // sample. Fall back to the permanent host record if this poll has no GPU
+      // rows, such as a temporary nvidia-smi failure with process data present.
+      const gpuName = gpus.find((gpu) => gpu?.name)?.name
+        ?? stmt.getHostGpuName.get(hostId)?.gpu_name
+        ?? null;
+      const configuredPrice = gpuName ? priceRates?.[gpuName] : null;
+      const price = Number.isFinite(configuredPrice) && configuredPrice >= 0
+        ? configuredPrice
+        : null;
+
+      for (const u of users) {
+        const gpuSeconds = u.gpus * dtS;
+        const smGpuSeconds = (u.smSum / 100) * dtS;
+        const isPriced = price !== null;
         stmt.upsertRollup.run(
           bucketTs, hostId, u.username,
-          u.gpus * dtS,
-          (u.smSum / 100) * dtS,
+          gpuSeconds,
+          smGpuSeconds,
           u.memSum * dtS,
           u.gpus,
           u.memSum,
+          isPriced ? (gpuSeconds / 3600) * price : 0,
+          isPriced ? (smGpuSeconds / 3600) * price : 0,
+          isPriced ? 0 : gpuSeconds,
         );
+      }
+    }
+
+    // Async sampling joins only persisted observations whose attempts started
+    // in the same short window and whose measurements also arrived together.
+    if (peakSlotTs !== undefined) {
+      for (const { username, gpus: cards } of users) stmt.upsertPeak.run(bucketTs, username, cards);
+      if (peakSlotTs !== null) {
+        const observedFrom = Math.floor(ts / PEAK_WINDOW_MS) * PEAK_WINDOW_MS;
+        for (const { username, cards } of stmt.sampledPeak.all(peakSlotTs, observedFrom, observedFrom + PEAK_WINDOW_MS)) {
+          stmt.upsertPeak.run(bucketTs, username, cards);
+        }
       }
     }
 
@@ -227,6 +215,7 @@ export function recordSuccess(db, stmt, prevTs, intervalMs, hostId, sample) {
   }
 
   prevTs.set(hostId, ts);
+  return true;
 }
 
 /** Drop raw samples past the retention window. Rollups are never pruned. */

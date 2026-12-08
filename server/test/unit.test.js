@@ -8,11 +8,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deriveHostLabel, loadConfig, parseJsonc, resolveHostLabel, serializeConfig } from '../config.js';
 import { Collector, computeCpuPct, deriveSample, shellQuote } from '../collector.js';
-import { Db, aggregateUserUsage, occupancyCost } from '../db/index.js';
-import { repairContainerUids } from '../db/repairs.js';
+import { Db, aggregateUserUsage } from '../db/index.js';
+import { backfillUsageCosts, backfillUsagePeak, repairContainerUids } from '../db/repairs.js';
 import { loadPrices, priceOfGpuName } from '../prices.js';
 import { State, decodeThrottle, displayGpuName, gpuCountWarning, thermalShare, throttleWarnings } from '../state.js';
-import { parseTime, publicAdminConfig } from '../api.js';
+import { createApi, parseTime, publicAdminConfig } from '../api.js';
 import { Auth, parseCookies, ACCESS_COOKIE } from '../auth.js';
 import { AdminConfigSchema } from '../../shared/schema.ts';
 // --------------------------------------------------------------- config -----
@@ -310,7 +310,7 @@ test('a learned hostname survives later poll failures', () => {
   state.applyResult('h1', { ok: false, error: 'ssh timeout', durationMs: 1 });
 
   assert.equal(state.labelFor('h1'), 'Server20');
-  const [host] = state.buildSnapshot().hosts;
+  const [host] = state.buildSnapshot(Date.now() + 6000).hosts;
   assert.equal(host.label, 'Server20');
   assert.equal(host.status, 'stale');
 });
@@ -370,17 +370,46 @@ test('status is ok right after a successful poll', () => {
   assert.equal(state.buildSnapshot().hosts[0].status, 'ok');
 });
 
-test('status turns stale (yellow) after a single failed poll', () => {
+test('a single failed poll retains fresh data and reports its error', () => {
   const state = stateWithSample({ failures: 1 });
-  assert.equal(state.buildSnapshot().hosts[0].status, 'stale');
+  const [host] = state.buildSnapshot().hosts;
+  assert.equal(host.status, 'ok');
+  assert.equal(host.last_error, 'boom');
+  assert.equal(state.buildSnapshot(Date.now() + 6000).hosts[0].status, 'stale');
 });
 
 test('status turns down (red) only after the configured number of failures', () => {
   const two = stateWithSample({ failures: 2 });
-  assert.equal(two.buildSnapshot().hosts[0].status, 'stale');
+  assert.equal(two.buildSnapshot().hosts[0].status, 'ok');
 
   const three = stateWithSample({ failures: 3 });
   assert.equal(three.buildSnapshot().hosts[0].status, 'down');
+});
+
+test('host policy governs freshness and stale data is excluded from live totals', () => {
+  const config = makeConfig();
+  const slow = { ...config.hosts[0], id: 'slow', poll: { stale_after_ms: 15000, down_after_failures: 2 } };
+  config.hosts.push(slow);
+  const state = new State(config);
+  const ts = Date.now() - 7000;
+  const sample = sampleResult('node', {
+    ts,
+    gpus: [{ index: 0, uuid: 'gpu-0', util: 50 }],
+    procs: [{ gpuIndex: 0, gpuUuid: 'gpu-0', username: 'alice', pid: 1 }],
+  });
+  state.applyResult('h1', sample);
+  state.applyResult('slow', sample);
+  const fail = { ok: false, error: 'timeout' };
+  state.applyResult('slow', fail);
+
+  const snapshot = state.buildSnapshot();
+  assert.deepEqual(snapshot.hosts.map((host) => host.status), ['stale', 'ok']);
+  assert.equal(snapshot.hosts[0].gpus.length, 1);
+  assert.equal(snapshot.summary.gpus_total, 1);
+  assert.equal(snapshot.users[0].gpu_count, 1);
+
+  state.applyResult('slow', fail);
+  assert.equal(state.buildSnapshot().hosts[1].status, 'down');
 });
 
 test('a host that never succeeded warns after its first failure', () => {
@@ -424,6 +453,8 @@ test('transitions reach onTransition subscribers for logging', () => {
   state.onTransition((t) => seen.push(t.kind));
 
   state.applyResult('h1', { ok: false, error: 'x', durationMs: 1 });
+  state.hosts.get('h1').lastOk = Date.now() - 6000;
+  state.refreshStatuses();
   state.applyResult('h1', { ok: false, error: 'x', durationMs: 1 });
   state.applyResult('h1', { ok: false, error: 'x', durationMs: 1 });
   state.applyResult('h1', {
@@ -470,7 +501,7 @@ test('down transition emits a down event exactly once', () => {
   const third = state.applyResult('h1', { ok: false, error: 'x', durationMs: 1 });
   const fourth = state.applyResult('h1', { ok: false, error: 'x', durationMs: 1 });
 
-  assert.deepEqual(first.map((e) => e.kind), ['stale']);
+  assert.deepEqual(first.map((e) => e.kind), []);
   assert.deepEqual(second.map((e) => e.kind), []);
   assert.deepEqual(third.map((e) => e.kind), ['down']);
   // Staying down must not spam the event log on every subsequent cycle.
@@ -1153,6 +1184,24 @@ test('admin config carries net_mounts through from the configuration', () => {
   assert.deepEqual(publicAdminConfig(without).hosts[0].net_mounts, []);
 });
 
+test('host poll overrides survive the configuration and admin round trip', () => {
+  const config = loadConfig();
+  const poll = { interval_ms: 60000, timeout_ms: 45000, down_after_failures: 5 };
+  const dir = mkdtempSync(join(tmpdir(), 'gpustatus-poll-config-'));
+  try {
+    const path = join(dir, 'hosts.json');
+    const hosts = [{ ...config.hosts[0], poll }, config.hosts[1]];
+    writeFileSync(path, serializeConfig({ ...config, hosts }), 'utf8');
+    const reloaded = loadConfig(path);
+    const admin = AdminConfigSchema.parse(publicAdminConfig(reloaded));
+    assert.deepEqual(reloaded.hosts[0].poll, poll);
+    assert.deepEqual(admin.hosts[0].poll, poll);
+    assert.equal(reloaded.hosts[1].poll, null);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
 // ------------------------------------------------------- GPU display names --
 
 const GPU_MAP = {
@@ -1233,63 +1282,87 @@ test('the rate card lives outside hosts.json and keys off nvidia-smi names', () 
   }
 });
 
-test('occupancy cost prices held card-hours, and never charges an unlisted model at 0', () => {
-  const rates = {
-    'NVIDIA GeForce RTX 3090': 1.2,
-    'NVIDIA RTX 6000D': 10,
-  };
-  const priceOfName = (n) => priceOfGpuName(n, rates);
-
-  // 2 card-hours on a 3090 = 2 * 1.2.
-  const priced = occupancyCost(7200, 3600, 'NVIDIA GeForce RTX 3090', priceOfName);
-  assert.equal(priced.cost_yuan, 2.4);
-  // Effective cost uses SM hours, same rate -- the "if billed for useful work"
-  // column, not a different price.
-  assert.equal(priced.effective_cost_yuan, 1.2);
-  assert.equal(priced.unpriced_gpu_hours, 0);
-
-  // 6000D is the premium tier: same hours, much higher bill.
-  const premium = occupancyCost(7200, 0, 'NVIDIA RTX 6000D', priceOfName);
-  assert.equal(premium.cost_yuan, 20);
-
-  // Unlisted model: cost is null (unknown), and the hours are still accounted.
-  const unpriced = occupancyCost(3600, 0, 'NVIDIA H100', priceOfName);
-  assert.equal(unpriced.cost_yuan, null);
-  assert.equal(unpriced.unpriced_gpu_hours, 1);
-
-  // Sub-fen durations must keep their value through the full-precision path;
-  // a premature toFixed(2) here would turn 10s on a 0.5 rate into 0.
-  const blink = occupancyCost(10, 0, 'NVIDIA GeForce RTX 3090', priceOfName);
-  assert.ok(blink.cost_yuan > 0 && blink.cost_yuan < 0.01, `tiny cost collapsed to ${blink.cost_yuan}`);
-});
-
-test('occupancy cost treats a missing integral as unknown, never as 0 yuan', () => {
-  const rates = { 'NVIDIA GeForce RTX 3090': 1.2 };
-  const priceOfName = (n) => priceOfGpuName(n, rates);
-  const missing = occupancyCost(null, null, 'NVIDIA GeForce RTX 3090', priceOfName);
-  assert.equal(missing.cost_yuan, null);
-  assert.equal(missing.unpriced_gpu_hours, 0);
-  // A real zero is zero -- only NULL is "we do not know".
-  const idle = occupancyCost(0, 0, 'NVIDIA GeForce RTX 3090', priceOfName);
-  assert.equal(idle.cost_yuan, 0);
-});
-
-test('a rate change restates the whole cost history; old prices are discarded', () => {
-  // The cost columns are an internal research-compute estimate, not a bill.
-  // Only the CURRENT rate card is ever applied -- there is no price history
-  // in the database and none is wanted.
-  const hours = 3600 * 10; // 10 occupied card-hours already in the rollup
+test('rate changes affect new GPU usage only and leave reported charges unchanged', async () => {
   const oldRates = { 'NVIDIA GeForce RTX 3090': 1.2 };
-  const newRates = { 'NVIDIA GeForce RTX 3090': 2.0 };
+  const db = new Db(':memory:', { intervalMs: 3600000, priceRates: oldRates });
+  const sample = (ts, model = 'NVIDIA GeForce RTX 3090') => ({
+    ts,
+    host: { cpuPct: 10, memPct: 20, ncpu: 8 },
+    gpus: [{ index: 0, name: model, util: 50, memUsedMib: 100, memTotalMib: 1000 }],
+    procs: [{ gpuIndex: 0, username: 'alice', smPct: 50, usedMemMib: 100 }],
+    uptimeS: 100,
+    driverVersion: 'test',
+    hostname: 'gpu1',
+    label: null,
+    warnings: [],
+  });
+  const start = 1_700_000_000_000;
 
-  const before = occupancyCost(hours, 0, 'NVIDIA GeForce RTX 3090', (n) => priceOfGpuName(n, oldRates));
-  const after = occupancyCost(hours, 0, 'NVIDIA GeForce RTX 3090', (n) => priceOfGpuName(n, newRates));
+  db.recordSuccess('gpu1', sample(start));
+  db.recordSuccess('gpu1', sample(start + 3600000));
+  db.recordSuccess('gpu2', sample(start, 'NVIDIA H100'));
+  db.recordSuccess('gpu2', sample(start + 3600000, 'NVIDIA H100'));
+  let row = db.db.prepare(`
+    SELECT SUM(gpu_seconds) AS gpu_seconds,
+           SUM(sm_gpu_seconds) AS sm_gpu_seconds,
+           SUM(cost_yuan) AS cost_yuan,
+           SUM(effective_cost_yuan) AS effective_cost_yuan
+      FROM usage_rollup WHERE host_id = 'gpu1'`,
+  ).get();
+  assert.equal(row.cost_yuan, 1.2);
+  assert.equal(row.effective_cost_yuan, 0.6);
 
-  assert.equal(before.cost_yuan, 12);
-  // Same stored card-hours, new rate -> the entire history now reads at the new
-  // price. Nothing is weighted by when it was used.
-  assert.equal(after.cost_yuan, 20);
-  assert.equal(after.gpu_price, 2);
+  db.setPriceRates({
+    'NVIDIA GeForce RTX 3090': 2.0,
+    'NVIDIA H100': 3.0,
+  });
+  db.recordSuccess('gpu1', sample(start + 7200000));
+  db.recordSuccess('gpu2', sample(start + 7200000, 'NVIDIA H100'));
+  row = db.db.prepare(`
+    SELECT SUM(gpu_seconds) AS gpu_seconds,
+           SUM(sm_gpu_seconds) AS sm_gpu_seconds,
+           SUM(cost_yuan) AS cost_yuan,
+           SUM(effective_cost_yuan) AS effective_cost_yuan
+       FROM usage_rollup WHERE host_id = 'gpu1'`,
+  ).get();
+  assert.equal(row.gpu_seconds, 7200);
+  assert.equal(row.cost_yuan, 3.2, 'the first hour changed after the rate update');
+  assert.equal(row.effective_cost_yuan, 1.6);
+  const unpricedRow = db.db.prepare(`
+    SELECT SUM(cost_yuan) AS cost_yuan,
+           SUM(unpriced_gpu_seconds) AS unpriced_gpu_seconds
+      FROM usage_rollup WHERE host_id = 'gpu2'`,
+  ).get();
+  assert.equal(unpricedRow.cost_yuan, 3, 'the new H100 rate repriced prior usage');
+  assert.equal(unpricedRow.unpriced_gpu_seconds, 3600);
+
+  const api = createApi({
+    state: {},
+    db,
+    auth: { enabled: false },
+    accessAuth: { enabled: false },
+    reloadConfig() {},
+    config: {},
+    priceRates: { 'NVIDIA GeForce RTX 3090': 2.0 },
+  });
+  const response = {
+    writeHead(status) {
+      this.status = status;
+    },
+    end(body) {
+      this.body = JSON.parse(body);
+    },
+  };
+  await api(
+    { method: 'GET', headers: {}, socket: {} },
+    response,
+    new URL(`http://localhost/api/usage/totals?from=${start - 3600000}&to=${start + 10800000}`),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(response.body.rows[0].cost_yuan, 6.2);
+  assert.equal(response.body.rows[0].unpriced_gpu_hours, 1);
+
+  db.close();
 });
 
 // --------------------------------------------------- announcement + notes --
@@ -1658,48 +1731,58 @@ test('a host added by hot reload appears where the config puts it, not last', ()
   assert.equal(state.hosts.get('gpu05').totalPolls, 42, 'live state was lost on reload');
 });
 
-test('the simultaneous peak spans machines, unlike the per-host rollup', () => {
-  // The usage table showed "the most on any ONE machine". A user running 6 GPUs
-  // on each of three machines at once read as 6 instead of 18 -- on the real
-  // 16-machine cluster this undercounted 4 of 16 users.
-  //
-  // usage_rollup cannot express this: it is keyed by (hour, host, user). Hence
-  // usage_peak, written once per cycle when every host's sample is in hand.
+test('asynchronous peaks combine close observations and can be rebuilt', () => {
   const db = new Db(':memory:');
-  const gpu = (index) => ({ gpuIndex: index, username: 'alice' });
-  const sample = (procs) => ({ procs, hostname: 'h', gpus: [], disks: [] });
+  db.registerHosts(['gpu1', 'gpu2', 'gpu3'].map((id) => ({ id, ssh: id })));
+  const base = 1_800_000_000_000;
+  const store = (hostId, completed, started, username, indexes) => db.recordSuccess(hostId, {
+    ts: base + completed,
+    host: {},
+    gpus: [],
+    procs: indexes.map((gpuIndex, pid) => ({ gpuIndex, username, pid })),
+  }, { peakSlotTs: base + started });
 
-  db.recordCyclePeaks([
-    { hostId: 'gpu1', sample: sample([gpu(0), gpu(1), gpu(2)]) },
-    { hostId: 'gpu2', sample: sample([gpu(0), gpu(1), gpu(2)]) },
-    { hostId: 'gpu3', sample: sample([gpu(0)]) },
-  ]);
+  store('gpu1', 6500, 0, 'alice', [0, 0, 1]);
+  store('gpu2', 7300, 0, 'alice', [0, 1]);
+  store('gpu3', 11200, 0, 'alice', [0, 1, 2]); // arrived in a later window
+  store('gpu1', 15100, 5000, 'bob', [0, 1]);
+  store('gpu2', 15100, 10000, 'bob', [0, 1]); // same timestamp, different start windows
+  store('gpu3', 16000, 10000, null, [0]);
+  const peaks = () => db.db.prepare('SELECT username, peak_gpus FROM usage_peak ORDER BY username').all();
+  const expected = [{ username: 'alice', peak_gpus: 4 }, { username: 'bob', peak_gpus: 2 }];
+  assert.deepEqual(peaks(), expected);
+  db.db.exec('DELETE FROM usage_peak');
+  backfillUsagePeak(db.db);
+  assert.deepEqual(peaks(), expected);
+  db.close();
+});
 
-  const row = db.db.prepare('SELECT * FROM usage_peak WHERE username = ?').get('alice');
-  assert.equal(row.peak_gpus, 7, 'the peak did not span machines');
+test('asynchronous billing credits the host cadence and skips the failed interval', () => {
+  const db = new Db(':memory:', { intervalMs: 30000, priceRates: { Model: 36 } });
+  db.registerHosts([{ id: 'slow', ssh: 'slow' }]);
+  const base = 1_800_000_000_000;
+  const store = (offset) => db.recordSuccess('slow', {
+    ts: base + offset,
+    host: {},
+    gpus: [{ index: 0, uuid: 'gpu-a', name: 'Model', util: 50 }],
+    procs: [{ gpuIndex: 0, gpuUuid: 'gpu-a', username: 'alice', smPct: 50, pid: 1 }],
+  }, { intervalMs: 60000, peakSlotTs: null });
 
-  // The SAME card in two processes must not count twice.
-  db.recordCyclePeaks([
-    { hostId: 'gpu1', sample: sample([gpu(0), gpu(0), gpu(1)]) },
-  ]);
-  db.recordCyclePeaks([{ hostId: 'gpu1', sample: sample([gpu(0)]) }]);
-  assert.equal(
-    db.db.prepare('SELECT peak_gpus FROM usage_peak WHERE username = ?').get('alice').peak_gpus,
-    7,
-    'a repeated card was counted twice, or a lower cycle replaced the peak',
+  assert.equal(store(0), true);
+  assert.equal(store(60000), true);
+  assert.equal(store(121000), true);
+  assert.equal(store(121000), false);
+  db.recordFailure('slow', base + 180000, 'ssh timeout');
+  assert.equal(store(120999), false);
+  assert.equal(store(225000), true);
+  assert.equal(store(285000), true);
+  assert.deepEqual(
+    db.db.prepare('SELECT credited_ms FROM host_sample ORDER BY ts').all().map((r) => r.credited_ms),
+    [0, 60000, 61000, 0, 60000],
   );
-
-  // Only the maximum is kept, so a cycle where a machine failed to answer can
-  // never lower the recorded peak.
-  db.recordCyclePeaks([{ hostId: 'gpu1', sample: sample([gpu(0)]) }]);
-  assert.equal(
-    db.db.prepare('SELECT peak_gpus FROM usage_peak WHERE username = ?').get('alice').peak_gpus,
-    7,
-  );
-
-  // An unresolved owner is skipped rather than attributed to nobody.
-  db.recordCyclePeaks([{ hostId: 'gpu9', sample: sample([{ gpuIndex: 0, username: null }]) }]);
-  assert.equal(db.db.prepare('SELECT COUNT(*) AS c FROM usage_peak').get().c, 1);
+  const rollup = db.db.prepare('SELECT gpu_seconds, cost_yuan FROM usage_rollup').get();
+  assert.equal(rollup.gpu_seconds, 181);
+  assert.ok(Math.abs(rollup.cost_yuan - 1.81) < 1e-10);
   db.close();
 });
 
@@ -1800,7 +1883,7 @@ test('repairContainerUids leaves unmapped numeric names alone', () => {
   db.close();
 });
 
-test('cost is computed from permanent host model names, not from pruned samples', () => {
+test('legacy usage costs are backfilled from permanent host model names', () => {
   const db = new Db(':memory:');
   const ts = Date.now();
   db.db
@@ -1824,19 +1907,14 @@ test('cost is computed from permanent host model names, not from pruned samples'
     )
     .run(Math.floor(ts / 3600000) * 3600000, 'gpu2', 'alice', 3600, 3600, 0, 1, 0);
 
-  const names = db.loadHostGpuNames();
-  assert.equal(names.get('gpu1'), 'NVIDIA GeForce RTX 3090');
-  assert.equal(names.get('gpu2'), 'NVIDIA RTX 6000D');
-
   const rates = { 'NVIDIA GeForce RTX 3090': 1.2, 'NVIDIA RTX 6000D': 10 };
-  const priceOfName = (n) => priceOfGpuName(n, rates);
-  let cost = 0;
-  for (const r of db.queryUsageByUserHost({ fromTs: ts - 3600000, toTs: ts + 3600000 })) {
-    const c = occupancyCost(r.gpu_seconds, r.sm_gpu_seconds, names.get(r.host_id), priceOfName);
-    cost += c.cost_yuan ?? 0;
-  }
+  db.db.prepare('DELETE FROM meta WHERE key = ?').run('usage_cost_baseline_v1');
+  backfillUsageCosts(db.db, rates);
+
+  const rows = db.queryUsageByUserHost({ fromTs: ts - 3600000, toTs: ts + 3600000 });
   // 1h on 3090 (1.2) + 1h on 6000D (10) = 11.2 -- mixed models price per host.
-  assert.equal(Number(cost.toFixed(2)), 11.2);
+  assert.equal(rows.reduce((sum, row) => sum + row.cost_yuan, 0), 11.2);
+  assert.equal(rows.reduce((sum, row) => sum + row.effective_cost_yuan, 0), 10.6);
   db.close();
 });
 

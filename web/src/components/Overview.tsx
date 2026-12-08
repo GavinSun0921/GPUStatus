@@ -17,8 +17,10 @@ export function Overview({ snapshot, now }: { snapshot: Snapshot; now: number })
   ].filter(Boolean);
 
   const hostColor = s.hosts_down > 0 ? colors.danger : problems.length ? colors.warn : colors.ok;
-  const memPct = s.gpus_mem_total_mib > 0 ? (s.gpus_mem_used_mib / s.gpus_mem_total_mib) * 100 : 0;
-  const allocPct = s.gpus_total > 0 ? (s.gpus_allocated / s.gpus_total) * 100 : 0;
+  const hasGpus = s.gpus_total > 0;
+  const hasMemory = s.gpus_mem_total_mib > 0;
+  const memPct = hasMemory ? (s.gpus_mem_used_mib / s.gpus_mem_total_mib) * 100 : undefined;
+  const allocPct = hasGpus ? (s.gpus_allocated / s.gpus_total) * 100 : undefined;
   // Derived rather than sent, so the same figure cannot accidentally be shown
   // twice the way "显卡占用"/"空闲显卡" once were.
   const freeGpus = Math.max(0, s.gpus_total - s.gpus_allocated);
@@ -43,22 +45,20 @@ export function Overview({ snapshot, now }: { snapshot: Snapshot; now: number })
         <Col xs={12} sm={8} lg={6}>
           <SummaryCard
             label="显卡占用"
-            value={`${s.gpus_allocated} / ${s.gpus_total}`}
-            suffix="张"
+            value={hasGpus ? `${s.gpus_allocated} / ${s.gpus_total}` : '—'}
+            suffix={hasGpus ? '张' : undefined}
             color={colors.accent}
             percent={allocPct}
-            sub={
-              freeGpus > 0 ? `${freeGpus} 张无进程` : `${s.users_active} 人占用全部显卡`
-            }
+            sub={hasGpus ? `${freeGpus} 张无进程` : undefined}
           />
         </Col>
         <Col xs={12} sm={8} lg={6}>
           <SummaryCard
             label="显存占用"
-            value={gib(s.gpus_mem_used_mib, 0)}
+            value={hasMemory ? gib(s.gpus_mem_used_mib, 0) : '—'}
             color={colors.accent}
             percent={memPct}
-            sub={`共 ${gib(s.gpus_mem_total_mib, 0)}`}
+            sub={hasMemory ? `共 ${gib(s.gpus_mem_total_mib, 0)}` : undefined}
           />
         </Col>
         <Col xs={12} sm={8} lg={6}>

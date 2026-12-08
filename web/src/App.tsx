@@ -189,7 +189,7 @@ function Shell({
           <div className="header-right">
             {snapshot && (
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                {snapshot.config.interval_ms / 1000}s 轮询 ·{' '}
+                采集 ·{' '}
                 {snapshot.last_poll_completed_at ? ago(now - snapshot.last_poll_completed_at) : '—'}
                 {!connected && <Typography.Text type="warning"> · 连接中断,重连中</Typography.Text>}
               </Typography.Text>

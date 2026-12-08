@@ -322,16 +322,16 @@ export const UsageRowSchema = z.object({
   effective_gpu_hours: z.number(),
   mem_gib_hours: z.number(),
   /**
-   * Occupancy cost = occupied GPU-hours x the host model's card-hour rate.
+   * Accrued occupancy charge stored when the GPU usage interval was recorded.
    *
-   * Null (not 0) when the model has no configured price -- charging an
-   * unlisted card at zero would understate the bill. `unpriced_gpu_hours`
-   * carries the hours that could not be priced.
+   * Null when the range contains no priced card-time. `unpriced_gpu_hours`
+   * carries card-time that had no configured rate when it was recorded.
    */
   cost_yuan: z.number().nullable(),
   effective_cost_yuan: z.number().nullable(),
   unpriced_gpu_hours: z.number(),
   gpu_model: str,
+  /** Current rate-card entry; persisted costs may reflect older rates. */
   gpu_price: z.number().nullable(),
 });
 
@@ -352,7 +352,7 @@ export const UsageTotalsRowSchema = z.object({
   gpu_hours: z.number(),
   effective_gpu_hours: z.number(),
   mem_gib_hours: z.number(),
-  /** Sum of per-host occupancy costs; null when nothing in range was priced. */
+  /** Sum of persisted occupancy charges; null when no card-time was priced. */
   cost_yuan: z.number().nullable(),
   effective_cost_yuan: z.number().nullable(),
   unpriced_gpu_hours: z.number(),
@@ -398,6 +398,12 @@ export const EditableHostSchema = z.object({
   ssh: z.string(),
   group: z.string(),
   expect_gpus: z.number().nullable(),
+  poll: z.object({
+    interval_ms: z.number().nullish(),
+    timeout_ms: z.number().nullish(),
+    stale_after_ms: z.number().nullish(),
+    down_after_failures: z.number().nullish(),
+  }).nullish(),
   /** null = never configured (show every discovered disk); [] = show none */
   disks: z.array(z.string()).nullable(),
   net_mounts: z.array(z.string()),

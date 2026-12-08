@@ -158,6 +158,7 @@ export function serializeConfig(config) {
     if (h.expectGpus !== null && h.expectGpus !== undefined) {
       fields.push(`      "expect_gpus": ${h.expectGpus}`);
     }
+    if (h.poll != null) fields.push(`      "poll": ${j(h.poll)}`);
     if (Array.isArray(h.disks)) {
       // Written even when empty, because "ticked nothing" is a real choice that
       // must survive a save rather than reverting to "show everything".
@@ -427,6 +428,7 @@ export function loadConfig(configPath) {
       ssh: target,
       group: h.group || null,
       expectGpus,
+      poll: h.poll ?? null,
       disks,
       netMounts,
       note: h.note || null,

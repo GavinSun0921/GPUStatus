@@ -377,7 +377,7 @@ export function UserProcTable({ rows }: { rows: UserProcRow[] }) {
                     // Cumulative occupancy cost, same reading as the machine
                     // page's process table.
                     title: (
-                      <Tooltip title="按进程运行时长估算,不等于账单,同卡多进程不重复计费。正式占用成本见「用量」页。">
+                      <Tooltip title="按单个进程运行时长估算；共享卡上的多个进程会分别显示此估算。课题组正式占用计费见「用量」页。">
                         <span style={{ borderBottom: '1px dotted currentColor', cursor: 'help' }}>
                           累计成本
                         </span>

@@ -16,7 +16,7 @@ type RateRow = {
  *
  * Deliberately not an inventory: this page only answers "what does one card-hour
  * of this model cost". Machine placement lives on the 总览 / 机器 cards. Prices
- * are always the CURRENT rates -- a research-compute estimate, not a bill.
+ * are applied to new usage; previously accrued charges retain their rates.
  */
 export function RatesView() {
   const { token } = theme.useToken();

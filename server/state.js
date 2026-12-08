@@ -4,9 +4,8 @@
  * The status light has four states:
  *
  *   unknown  never successfully polled
- *   ok       GREEN  -- last poll succeeded and the data is inside the freshness window
- *   stale    YELLOW -- data is older than poll.stale_after_ms, or a poll failed
- *                      but not yet often enough to call the host down
+ *   ok       GREEN  -- last successful data is inside this host's freshness window
+ *   stale    YELLOW -- last success is too old, or no sample has succeeded yet
  *   down     RED    -- poll.down_after_failures consecutive failures
  *
  * Status is derived from timestamps on every read rather than being latched at
@@ -17,13 +16,14 @@
 import { aggregateUserUsage } from './db/index.js';
 import { resolveHostLabel } from './config.js';
 import { priceOfGpuName } from './prices.js';
+import { hostPollSettings } from './poll-scheduler.js';
 
 /**
  * Cumulative occupancy cost of one process: elapsed card-time x the model rate.
  *
- * Shared cards count each process separately -- this is a rough research-compute
- * indicator, not a bill. Null when the model is unpriced or the runtime is
- * unknown, never a silent 0.
+ * Shared cards count each process separately, so this live display is an
+ * estimate. Official usage-page charges are accrued in the persisted rollup.
+ * Null when the model is unpriced or the runtime is unknown, never a silent 0.
  */
 function processCostYuan(elapsedS, pricePerHour) {
   if (elapsedS == null || pricePerHour == null) return null;
@@ -100,22 +100,32 @@ export function decodeThrottle(mask, { idle = false } = {}) {
  * appeared since the last poll), so a brand-new job still shows a figure rather
  * than a dash.
  */
-function windowedSm(ring, fallbackSum, fallbackGpus) {
-  let sum = fallbackSum;
-  let gpus = fallbackGpus;
-  if (ring && ring.length > 0) {
-    sum = 0;
-    gpus = 0;
-    for (const r of ring) {
-      sum += r.sum;
-      gpus += r.gpus;
-    }
+const smTimeWeight = Symbol('sm time weight');
+
+function windowedSm(ring, fallbackSum, fallbackGpus, now) {
+  let count = 0;
+  let sum = 0;
+  let cardMs = 0;
+  let percentCardMs = 0;
+  const from = now - USER_SM_WINDOW_MS;
+  for (const reading of ring ?? []) {
+    if (reading.ts <= from) continue;
+    count += reading.gpus;
+    sum += reading.sum;
+    const ms = Math.min(reading.ms, reading.ts - from);
+    percentCardMs += reading.sum * ms;
+    cardMs += reading.gpus * ms;
   }
+  if (count === 0) {
+    count = fallbackGpus;
+    sum = fallbackSum;
+  }
+  const avg = cardMs > 0 ? percentCardMs / cardMs : count > 0 ? sum / count : null;
   return {
-    sm_pct_avg: gpus > 0 ? Number((sum / gpus).toFixed(1)) : null,
-    /** How many card-samples the average is over; 0 when nothing reported. */
-    sm_counted_gpus: gpus,
-    sm_pct_sum: Number(sum.toFixed(1)),
+    sm_pct_avg: avg === null ? null : Number(avg.toFixed(1)),
+    sm_counted_gpus: count,
+    sm_pct_sum: avg === null ? 0 : Number((avg * count).toFixed(1)),
+    [smTimeWeight]: { percentCardMs, cardMs },
   };
 }
 
@@ -188,7 +198,7 @@ export function throttleWarnings(sample, thermal) {
 }
 
 /**
- * How many recent samples the thermal history remembers.
+ * Time covered by the thermal history, independent of sampling cadence.
  *
  * The throttle bitmask is INSTANTANEOUS, and a card near its thermal target
  * alternates: on Server19 the same card reports "power cap" in one sample and
@@ -197,10 +207,11 @@ export function throttleWarnings(sample, thermal) {
  * are never visible -- which is exactly the question an operator asks when a
  * card sits at 87 degrees.
  *
- * 240 samples is about an hour at the default 15s interval.
  */
-const THERMAL_WINDOW = 240;
+const THERMAL_WINDOW_MS = 60 * 60_000;
 const THERMAL_BITS = 0x020 | 0x040;
+
+const gpuIdentity = (gpu) => gpu.uuid ?? gpu.busId ?? gpu.index;
 
 /**
  * Samples needed before the share is reported.
@@ -281,8 +292,9 @@ export class State {
     /**
      * Occupancy rates (yuan / card-hour) keyed by the exact nvidia-smi name.
      *
-     * Injected from the standalone rate card and always the CURRENT table --
-     * cost on the live view is an internal estimate, not a billed history.
+     * Injected from the standalone rate card and always the CURRENT table.
+     * This price is used for the live per-process display; the billed usage
+     * total is calculated from the occupied-GPU-hours rollup in the DB layer.
      */
     this.priceRates = {};
     this.hosts = new Map();
@@ -340,7 +352,7 @@ export class State {
 
     for (const host of next.hosts) {
       const existing = previous.get(host.id);
-      if (existing) {
+      if (existing && existing.host.ssh === host.ssh) {
         existing.host = host;
         rebuilt.set(host.id, existing);
         continue;
@@ -449,25 +461,33 @@ export class State {
       // average over time instead of one instantaneous sample. See
       // USER_SM_WINDOW_MS.
       entry.userSm = entry.userSm ?? new Map();
+      const interval = hostPollSettings(this.config.poll, entry.host).intervalMs;
+      const elapsed = entry.lastOk === null ? interval : result.sample.ts - entry.lastOk;
+      const measuredMs = elapsed > 0 && elapsed <= interval * 2 && entry.consecutiveFailures === 0 ? elapsed : 0;
       for (const u of aggregateUserUsage(result.sample.procs ?? [], result.sample.gpus)) {
         // A sample with no readable utilisation contributes nothing; appending
         // it as a zero would reintroduce the bug this window exists to fix.
         if (u.smGpus === 0) continue;
         const ring = entry.userSm.get(u.username) ?? [];
-        ring.push({ ts: result.sample.ts, sum: u.smSum, gpus: u.smGpus });
+        ring.push({ ts: result.sample.ts, sum: u.smSum, gpus: u.smGpus, ms: measuredMs });
         const smCutoff = result.sample.ts - USER_SM_WINDOW_MS;
         while (ring.length > 0 && ring[0].ts < smCutoff) ring.shift();
         entry.userSm.set(u.username, ring);
       }
 
       entry.thermal = entry.thermal ?? new Map();
+      const thermalCutoff = result.sample.ts - THERMAL_WINDOW_MS;
+      for (const [key, ring] of entry.thermal) {
+        while (ring.length > 0 && ring[0].ts <= thermalCutoff) ring.shift();
+        if (!ring.length) entry.thermal.delete(key);
+      }
       for (const gpu of result.sample.gpus ?? []) {
         const mask = gpu.throttleMask;
         if (typeof mask !== 'number') continue;
-        const ring = entry.thermal.get(gpu.index) ?? [];
-        ring.push((mask & THERMAL_BITS) !== 0 ? 1 : 0);
-        if (ring.length > THERMAL_WINDOW) ring.shift();
-        entry.thermal.set(gpu.index, ring);
+        const key = gpuIdentity(gpu);
+        const ring = entry.thermal.get(key) ?? [];
+        ring.push({ ts: result.sample.ts, hot: (mask & THERMAL_BITS) !== 0 ? 1 : 0 });
+        entry.thermal.set(key, ring);
       }
       entry.latest = result.sample;
       entry.lastOk = result.sample.ts;
@@ -546,18 +566,17 @@ export class State {
   }
 
   #computeStatus(entry, now) {
+    const poll = hostPollSettings(this.config.poll, entry.host);
+    if (entry.consecutiveFailures >= poll.downAfterFailures) return STATUS.DOWN;
     if (entry.lastOk === null) {
       // Grey only until the first attempt. A host that has been tried and failed
       // is a problem worth showing immediately, not after the down threshold --
       // this is how a misconfigured ssh target becomes visible on cycle one.
-      if (entry.consecutiveFailures >= this.config.poll.downAfterFailures) return STATUS.DOWN;
       if (entry.consecutiveFailures > 0) return STATUS.STALE;
       return STATUS.UNKNOWN;
     }
-    if (entry.consecutiveFailures >= this.config.poll.downAfterFailures) return STATUS.DOWN;
     const age = now - entry.lastOk;
-    if (age > this.config.poll.staleAfterMs) return STATUS.STALE;
-    if (entry.consecutiveFailures > 0) return STATUS.STALE;
+    if (age > poll.staleAfterMs) return STATUS.STALE;
     return STATUS.OK;
   }
 
@@ -578,10 +597,9 @@ export class State {
     return transitions;
   }
 
-  /** Mark that a full poll cycle finished, and notify subscribers. */
-  cycleComplete() {
+  /** Remember the latest host completion independently of snapshot delivery. */
+  markPollCompleted() {
     this.lastPollCompletedAt = Date.now();
-    this.#emit('poll');
   }
 
   notify(reason = 'update') {
@@ -600,7 +618,7 @@ export class State {
   }
 
   /** Per-host user view, derived from the processes currently on its GPUs. */
-  #hostUsers(entry) {
+  #hostUsers(entry, now) {
     const latest = entry.latest;
     if (!latest) return [];
     return aggregateUserUsage(latest.procs, latest.gpus)
@@ -624,7 +642,7 @@ export class State {
           //   - summed over a time window, not one instant, because a bursty
           //     workload is 0% in roughly half of individual samples.
           // Getting either wrong reported a working job as an idle allocation.
-          ...windowedSm(entry.userSm?.get(u.username), u.smSum, u.smGpus),
+          ...windowedSm(entry.userSm?.get(u.username), u.smSum, u.smGpus, now),
           procs: procs.map((p) => {
             const gpu = latest.gpus?.find((g) => g.index === p.gpuIndex);
             return {
@@ -650,6 +668,10 @@ export class State {
     const h = entry.host;
     const latest = entry.latest;
     const ageMs = entry.lastOk === null ? null : now - entry.lastOk;
+    const thermal = new Map((latest?.gpus ?? []).map((gpu) => [
+      gpu.index,
+      entry.thermal?.get(gpuIdentity(gpu))?.filter(({ ts }) => ts > now - THERMAL_WINDOW_MS).map(({ hot }) => hot),
+    ]));
 
     return {
       id: h.id,
@@ -677,7 +699,7 @@ export class State {
       // thermal slowdown at 930 MHz against a 3105 MHz maximum.)
       warnings: [
         ...entry.lastWarnings,
-        ...throttleWarnings(latest, entry.thermal),
+        ...throttleWarnings(latest, thermal),
         // Fixed `expect_gpus` still wins when configured; otherwise this compares
         // against the machine's own recent high-water mark.
         ...[gpuCountWarning(latest, entry.gpuCounts, h.expectGpus)].filter(Boolean),
@@ -787,7 +809,7 @@ export class State {
         // Share of the recent window spent in thermal slowdown. The instant
         // bitmask alone hides this: a card can be power-capped in 99 samples and
         // thermally throttled in the next, and only the last one would show.
-        thermal_recent_pct: thermalShare(entry.thermal?.get(g.index)),
+        thermal_recent_pct: thermalShare(thermal.get(g.index)),
         throttled: decodeThrottle(g.throttleMask, {
           idle: g.nProcs === 0 && (g.util === null || g.util < 5),
         }).throttled,
@@ -810,7 +832,7 @@ export class State {
             ),
           })),
       })),
-      users: this.#hostUsers(entry),
+      users: this.#hostUsers(entry, now),
     };
   }
 
@@ -823,10 +845,11 @@ export class State {
     for (const entry of this.hosts.values()) this.#syncStatus(entry, now);
 
     const hosts = [...this.hosts.values()].map((e) => this.#hostView(e, now));
+    const observedHosts = hosts.filter((h) => h.status === STATUS.OK && !h.nvidia_error);
 
     // Cross-host per-user totals: the "who is using the cluster right now" view.
     const byUser = new Map();
-    for (const host of hosts) {
+    for (const host of observedHosts) {
       for (const u of host.users) {
         let agg = byUser.get(u.username);
         if (!agg) {
@@ -837,6 +860,8 @@ export class State {
             proc_count: 0,
             sm_pct_sum: 0,
             sm_gpu_count: 0,
+            percentCardMs: 0,
+            cardMs: 0,
             hosts: [],
           };
           byUser.set(u.username, agg);
@@ -849,20 +874,23 @@ export class State {
         // the divisor -- see aggregateUserUsage. Summing cards held while
         // summing only measured values is what turned a busy user into 0%.
         agg.sm_gpu_count += u.sm_pct_avg === null ? 0 : u.sm_counted_gpus;
+        agg.percentCardMs += u[smTimeWeight].percentCardMs;
+        agg.cardMs += u[smTimeWeight].cardMs;
         agg.hosts.push({ id: host.id, label: host.label, gpu_count: u.gpu_count, gpus: u.gpus });
       }
     }
     const users = [...byUser.values()]
-      .map((u) => ({
+      .map(({ cardMs, percentCardMs, ...u }) => ({
         ...u,
         mem_mib: Math.round(u.mem_mib),
         sm_pct_sum: Number(u.sm_pct_sum.toFixed(1)),
         sm_pct_avg:
-          u.sm_gpu_count > 0 ? Number((u.sm_pct_sum / u.sm_gpu_count).toFixed(1)) : null,
+          cardMs > 0 ? Number((percentCardMs / cardMs).toFixed(1))
+            : u.sm_gpu_count > 0 ? Number((u.sm_pct_sum / u.sm_gpu_count).toFixed(1)) : null,
       }))
       .sort((a, b) => b.gpu_count - a.gpu_count || b.mem_mib - a.mem_mib);
 
-    const gpus = hosts.flatMap((h) => h.gpus);
+    const gpus = observedHosts.flatMap((h) => h.gpus);
     // Only "a process holds it" is reported. Deriving a second "actually
     // computing" figure from utilisation was tried and removed: nvidia-smi
     // reports an INSTANTANEOUS sample, and one sample every poll interval cannot
