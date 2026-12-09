@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the FreeIPA SSH access baseline every hour
+
+[Timer]
+OnActiveSec=15s
+OnCalendar=hourly
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

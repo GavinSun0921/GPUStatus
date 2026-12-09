@@ -27,6 +27,7 @@ node server/index.js --once   # 单次采集试跑
 改完 UI 后：`npm test && npm run typecheck && npm run check:render`，并用 `npm run screenshot` 看图。
 
 部署到 `mgmt2`：`tools/offline-update.sh mgmt2 --build`，再重启 `gpustatus.service`。
+在 `mgmt2` 上不要用 `tmux capture-pane` 检查运维窗格：已确认会触发当前版本的 tmux 服务崩溃，导致同一服务下的 root shell 全部退出。见 [docs/ops.md](docs/ops.md) 的替代操作。
 
 ## 代码地图
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=Check FreeIPA SSH access for the GPU05 and GPU06 baseline
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45s
+UMask=0077
+RuntimeDirectory=gpustatus-hbac-check
+RuntimeDirectoryMode=0700
+LoadCredential=service.keytab:%h/.local/state/gpustatus-hbac/service.keytab
+Environment=KRB5CCNAME=FILE:%t/gpustatus-hbac-check/ccache
+Environment=LC_ALL=C
+ExecStartPre=/usr/bin/kinit -k -t %d/service.keytab gpustatus-hbac/mgmt2.ipa.npu-cvr.cn@IPA.NPU-CVR.CN
+ExecStart=/usr/bin/ipa hbactest --user=sunguodong --host=server05.ipa.npu-cvr.cn --service=sshd
+ExecStart=/usr/bin/ipa hbactest --user=sunguodong --host=server06.ipa.npu-cvr.cn --service=sshd

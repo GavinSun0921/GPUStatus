@@ -221,6 +221,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now gpustatus
 journalctl -u gpustatus -f
 ```
 
+课题组的 FreeIPA 节点登录核验由 `mgmt2` 上独立的 systemd 用户任务执行。服务凭据、定时任务、权限测试和恢复步骤见 [FreeIPA 节点登录权限核验](docs/ops.md#mgmt2freeipa-节点登录权限核验)。
+
 > `ExecStart` 里的 node 必须是绝对路径。nvm 用户可：
 >
 > ```bash
